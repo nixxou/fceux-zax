@@ -4,8 +4,10 @@ This is a fork of [FCEUX](https://github.com/TASEmulators/fceux), made for
 [Zaxnes](https://github.com/) — an NES emulator that renders games in 3D — so that FCEUX can be
 offered as a **second emulation engine** beside Zaxnes's own core, chosen per game.
 
-Nothing in `src/` changes behaviour. Everything new is in this directory, and the two patched
-FCEUX files are patched only so that the core can be compiled **without any driver at all**.
+Everything new is in this directory. The three patched FCEUX files are patched only so that the
+core can be compiled **without any driver at all**, so that a ROM can be loaded from memory
+rather than from a path, and so that the tile records Zaxnes's 3D renderer needs can be captured;
+none of it changes how FCEUX emulates.
 
 ## Licence
 
@@ -23,15 +25,18 @@ top of upstream.
 
 ## What was changed, and why
 
-Two files in `src/`, thirteen added lines in total, both marked with a `// ZAX:` comment:
+Three files in `src/`, **51 added lines** in total, every change marked with a `// ZAX:` comment:
 
 | File | Change | Why |
 |---|---|---|
 | `src/types.h:147` | adds `&& !defined(ZAX_FCEUX_CORE)` to the condition that auto-defines `__WIN_DRIVER__` | `WIN32` is defined by any MSVC build, so without this the whole **Windows GUI** branch of `fceu.cpp`, `input.cpp`, `state.cpp` and `video.cpp` compiled into the "no GUI" library and called into dialogs that do not exist |
 | `src/fceu.cpp:78` | a `ZAX_FCEUX_CORE` branch in the driver-header `#if`, taking `driver.h` and `extern int pal_emulation` directly | every other build includes one of `drivers/{win,Qt,sdl}`'s headers there; this is what lets `fceu.cpp` compile with none of them. `driver.h` and `pal_emulation` are the only two things it was getting through that include and nowhere else |
+| `src/fceu.cpp:437` | a consumed-once `FCEUFILE *zax_rom_override`, checked where `FCEUI_LoadGameVirtual` opens its path | Zaxnes hands the core ROM **bytes**, never a path — it has already read, decompressed and possibly patched the image. Everything after that one point, including the `FCEU_fclose` that takes ownership, is FCEUX's own load path untouched |
+| `src/ppu.cpp:1322` | two calls into `zax/zaxtiles.cpp` at the start of each rendered line, and their declarations | the tile-record capture Zaxnes's 3D renderer needs and FCEUX has no notion of. Both read PPU state only, touch no emulation state, and return at once when no tile sink is installed — which is the default |
 
 Nothing else in FCEUX is touched. In particular the CPU, both PPUs, the APU, the ~270 boards,
-cartridge loading, save-states and movie playback are byte-for-byte upstream's.
+cartridge loading, save-states and movie playback are byte-for-byte upstream's — the `ppu.cpp`
+change adds two calls and removes nothing.
 
 ## What is in this directory
 
@@ -39,6 +44,7 @@ cartridge loading, save-states and movie playback are byte-for-byte upstream's.
 |---|---|
 | `CMakeLists.txt` | builds the core alone as the static library `zaxfceux` — no Qt, no SDL, no Lua, no GUI, no debugger windows, no netplay transport, no AVI |
 | `zaxfceux.h` / `zaxfceux.cpp` | the C ABI Zaxnes calls, and the only surface it may use: no C++ type and no exception crosses it, every buffer comes with its length |
+| `zaxtiles.cpp` | the tile-record capture (lot FCEUX-1 step 6): the 8x8 records Zaxnes's 3D renderer needs, built by following Zaxnes's own capture rules |
 | `zaxstubs.cpp` | the driver side of `src/driver.h` — the `FCEUD_*` functions and the handful of driver-owned globals (`pal_emulation`, `dendy`, `turbo`, …) that the core reads and writes |
 | `scmrev.h` | stands in for the revision header `scripts/genGitHdr.bat` generates, so the build is reproducible and patches no FCEUX file to get there |
 | `build-msvc.cmd`, `build-linux.sh` | the documented build commands |
