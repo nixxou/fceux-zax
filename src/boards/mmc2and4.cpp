@@ -88,6 +88,39 @@ static void MMC2and4PPUHook(uint32 A) {
 	}
 }
 
+#ifdef ZAX_FCEUX_CORE
+// ZAX: the tile-record capture of zax/zaxtiles.cpp walks the $FD/$FE latch along a captured line
+// and puts it back afterwards, so that building records changes nothing (REQ-CORE-039 and
+// REQ-CORE-033 of the Zaxnes specification). Only the capture calls these three, and only while
+// this board is the live one -- which `PPU_hook == MMC2and4PPUHook` decides exactly, since
+// `ResetGameLoaded` clears `PPU_hook` before every load (src/fceu.cpp:401) and each board's Init
+// installs its own. `latch0` and `latch1` are file-static, which is why the accessors live here.
+
+// Non-zero when an MMC2/MMC4 cart is live; bit 1 is latch0 and bit 2 is latch1.
+int zax_mmc2_latches(void) {
+	if (PPU_hook != MMC2and4PPUHook)
+		return 0;
+	return 1 | (latch0 << 1) | (latch1 << 2);
+}
+
+// Puts back what zax_mmc2_latches returned. A state of 0 (another board) does nothing.
+void zax_mmc2_set_latches(int state) {
+	if (!(state & 1) || PPU_hook != MMC2and4PPUHook)
+		return;
+	latch0 = (state >> 1) & 1;
+	latch1 = (state >> 2) & 1;
+	Sync();
+}
+
+// Moves the latches on as the fetch of pattern `tile` from `pattern_table` ($0000 or $1000)
+// would, which is what the board's own PPU hook does for a real fetch.
+void zax_mmc2_advance_latch(int pattern_table, int tile) {
+	if (PPU_hook != MMC2and4PPUHook)
+		return;
+	MMC2and4PPUHook((uint32)((pattern_table & 0x1000) | ((tile & 0xFF) << 4)));
+}
+#endif
+
 static void MMC2and4Power(void) {
 	preg = 0;
 	latch0 = latch1 = 1;

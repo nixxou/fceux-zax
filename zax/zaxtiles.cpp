@@ -73,6 +73,15 @@ extern uint8 XOffset;
 uint32 zax_row_start = 0;
 uint32 zax_row_next = 0;
 
+// The MMC2/MMC4 $FD/$FE latch, from `src/boards/mmc2and4.cpp` (lot FCEUX-6 step 4). All three
+// answer "not this board" unless an MMC2 or MMC4 cart is live — they compare `PPU_hook` against
+// the board's own hook — so every other board pays one load and one comparison per captured tile
+// and nothing else. The accessors have to live in that file because `latch0` and `latch1` are
+// file-static there.
+int zax_mmc2_latches(void);
+void zax_mmc2_set_latches(int state);
+void zax_mmc2_advance_latch(int pattern_table, int tile);
+
 namespace {
 
 // The hardware's own limits, not ours.
@@ -145,12 +154,14 @@ void read_planes(uint32 address, uint64_t *plane0, uint64_t *plane1)
 	*plane1 = packed1;
 }
 
-// One 8x8 half of a sprite.
+// One 8x8 half of a sprite, and the MMC2/MMC4 latch moved on as its fetch would move it
+// (REQ-CORE-039), exactly as Zaxnes's `emit_sprite` does.
 void emit_sprite(int32_t index, int y, uint32 pattern, int x, uint8_t attribute)
 {
 	uint64_t plane0 = 0;
 	uint64_t plane1 = 0;
 	read_planes(pattern, &plane0, &plane1);
+	zax_mmc2_advance_latch(static_cast<int>(pattern & 0x1000), static_cast<int>((pattern >> 4) & 0xFF));
 
 	uint8_t flags = 0;
 	if (attribute & 0x40) flags |= ZAX_TILE_MIRROR_H;
@@ -193,15 +204,46 @@ void zax_tiles_capture_sprites(int line)
 	const uint32 table = (PPU[0] & 0x08) != 0 ? 0x1000u : 0x0000u;
 	const bool tall = (PPU[0] & 0x20) != 0;
 
+	// The sprites of this band, in OAM order.
+	int order[64];
+	int count = 0;
 	for (int n = 0; n < 64; n++)
 	{
-		const uint8_t oam_y = SPRAM[(n * 4) + 0];
-		const int top = static_cast<int>(oam_y) + 1;
-		if (top >= kVisibleLines || (top / 8) != band)
+		const int top = static_cast<int>(SPRAM[(n * 4) + 0]) + 1;
+		if (top < kVisibleLines && (top / 8) == band)
 		{
-			continue;
+			order[count++] = n;
 		}
+	}
 
+	// REQ-CORE-039 and REQ-CORE-044: on MMC2 and MMC4 the pattern a tile shows depends on the
+	// tiles fetched before it on the line, through the $FD/$FE latches. The capture therefore
+	// walks the line in DISPLAY order and moves the latch forward as it goes, which is why the
+	// sprites of one capture must be emitted by increasing x on those two boards, OAM number
+	// breaking ties. An insertion sort, because the order has to be stable so that equal x values
+	// stay in OAM order (REQ-ARCH-012) -- Zaxnes's `sort_sprites_by_x` is the same algorithm for
+	// the same reason.
+	const int saved_latches = zax_mmc2_latches();
+	if (saved_latches != 0)
+	{
+		for (int i = 1; i < count; i++)
+		{
+			const int current = order[i];
+			const uint8_t current_x = SPRAM[(current * 4) + 3];
+			int j = i;
+			while (j > 0 && SPRAM[(order[j - 1] * 4) + 3] > current_x)
+			{
+				order[j] = order[j - 1];
+				j--;
+			}
+			order[j] = current;
+		}
+	}
+
+	for (int i = 0; i < count; i++)
+	{
+		const int n = order[i];
+		const int top = static_cast<int>(SPRAM[(n * 4) + 0]) + 1;
 		const uint32 tile = SPRAM[(n * 4) + 1];
 		const uint8_t attribute = SPRAM[(n * 4) + 2];
 		const int x = SPRAM[(n * 4) + 3];
@@ -226,6 +268,10 @@ void zax_tiles_capture_sprites(int line)
 			emit_sprite(64 + n, top + 8, tall_table + (lower * 16), x, attribute);
 		}
 	}
+
+	// And the latch put back, so that the emulation is unchanged whether or not records were
+	// built (REQ-CORE-033). A state of 0 means another board and does nothing.
+	zax_mmc2_set_latches(saved_latches);
 }
 
 // The 33-tile background row owed by `line`, when the fine Y scroll of its row address is 1.
@@ -260,6 +306,11 @@ static void zax_tiles_capture_background(int line)
 	const int row_index = line / 8;
 	const int y = line - 1;
 
+	// REQ-CORE-039: on MMC2 and MMC4 the row is walked in display order with the $FD/$FE latch
+	// moving forward tile by tile, and the real latch put back afterwards (REQ-CORE-033). The
+	// loop below already goes left to right, so only the save and the restore are needed here.
+	const int saved_latches = zax_mmc2_latches();
+
 	for (int k = 0; k < kColumns; k++)
 	{
 		const int x = (8 * k) - fine_x;
@@ -292,9 +343,12 @@ static void zax_tiles_capture_background(int line)
 		uint64_t plane0 = 0;
 		uint64_t plane1 = 0;
 		read_planes(pattern_table + (static_cast<uint32>(tile) * 16), &plane0, &plane1);
+		zax_mmc2_advance_latch(static_cast<int>(pattern_table), static_cast<int>(tile));
 
 		add(plane0, plane1, x, y, (row_index * kColumns) + k, ZAX_TILE_BACKGROUND, palette);
 	}
+
+	zax_mmc2_set_latches(saved_latches);
 }
 
 // The last thing DoLine does: the background row owed by the line that has just finished, then

@@ -4,7 +4,7 @@ This is a fork of [FCEUX](https://github.com/TASEmulators/fceux), made for
 [Zaxnes](https://github.com/) — an NES emulator that renders games in 3D — so that FCEUX can be
 offered as a **second emulation engine** beside Zaxnes's own core, chosen per game.
 
-Everything new is in this directory. The three patched FCEUX files are patched only so that the
+Everything new is in this directory. The four patched FCEUX files are patched only so that the
 core can be compiled **without any driver at all**, so that a ROM can be loaded from memory
 rather than from a path, and so that the tile records Zaxnes's 3D renderer needs can be captured;
 none of it changes how FCEUX emulates.
@@ -25,13 +25,14 @@ top of upstream.
 
 ## What was changed, and why
 
-Three files in `src/`, **101 added lines** in total, every change marked with a `// ZAX:` comment:
+Four files in `src/`, **134 added lines** in total, every change marked with a `// ZAX:` comment:
 
 | File | Change | Why |
 |---|---|---|
 | `src/types.h:147` | adds `&& !defined(ZAX_FCEUX_CORE)` to the condition that auto-defines `__WIN_DRIVER__` | `WIN32` is defined by any MSVC build, so without this the whole **Windows GUI** branch of `fceu.cpp`, `input.cpp`, `state.cpp` and `video.cpp` compiled into the "no GUI" library and called into dialogs that do not exist |
 | `src/fceu.cpp:78` | a `ZAX_FCEUX_CORE` branch in the driver-header `#if`, taking `driver.h` and `extern int pal_emulation` directly | every other build includes one of `drivers/{win,Qt,sdl}`'s headers there; this is what lets `fceu.cpp` compile with none of them. `driver.h` and `pal_emulation` are the only two things it was getting through that include and nowhere else |
 | `src/fceu.cpp:437` | a consumed-once `FCEUFILE *zax_rom_override`, checked where `FCEUI_LoadGameVirtual` opens its path | Zaxnes hands the core ROM **bytes**, never a path — it has already read, decompressed and possibly patched the image. Everything after that one point, including the `FCEU_fclose` that takes ownership, is FCEUX's own load path untouched |
+| `src/boards/mmc2and4.cpp` | three accessors for the MMC2/MMC4 `$FD`/`$FE` latch: read it, put it back, and move it on as one pattern fetch would | the capture walks a captured line in display order with the latch moving tile by tile and puts the real latch back afterwards (REQ-CORE-039 and REQ-CORE-033). `latch0` and `latch1` are file-static here, which is why the accessors are too. All three answer "not this board" unless `PPU_hook` is this board's own hook, which `ResetGameLoaded` guarantees is exact |
 | `src/ppu.cpp` (7 places) | the tile capture's two call sites in `DoLine` — the sprites at the start of the line, the background row at the end — plus five one-line updates of the `zax_row_start` / `zax_row_next` pair, and the declarations of all of it | the tile-record capture Zaxnes's 3D renderer needs and FCEUX has no notion of. The two calls read PPU state only, touch no emulation state, and return at once when no tile sink is installed — which is the default. See the next section for the pair |
 
 Nothing else in FCEUX is touched. In particular the CPU, both PPUs, the APU, the ~270 boards,
