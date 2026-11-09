@@ -40,6 +40,13 @@ extern FCEUFILE *zax_rom_override;
 extern int RAMInitOption;
 extern int RAMInitSeed;
 
+// FCEUX's on-screen display. `vidGuiMsgEna` (video.cpp:75) is what gives a message its 180-frame
+// life (video.cpp:404-406); with it false `guiMessage.howlong` stays 0 and DrawMessage draws
+// nothing. `movieSubtitles` (fceu.cpp:116) is the other thing FCEU_PutImage can write into the
+// frame. Both are off here -- see zax_create.
+extern bool vidGuiMsgEna;
+extern bool movieSubtitles;
+
 namespace {
 
 bool g_live = false;
@@ -128,6 +135,16 @@ int32_t zax_create(void)
 		// Zaxnes's core is only meaningful between two machines with the same rule.
 		FCEUI_DisableSpriteLimitation(0);
 		FCEUI_SetRenderPlanes(true, true);
+
+		// **No on-screen display.** FCEU_PutImage runs at the end of every frame (fceu.cpp:840)
+		// and draws FCEUX's own message text straight into XBuf -- "Power on", "Reset", "NTSC
+		// mode set" -- for 180 frames each. A host that takes the frame for its own compositing
+		// must not be handed emulator captions baked into the picture, and when lot FCEUX-1
+		// compared the two engines they were the whole reason *no* ROM's frame 1 or frame 60
+		// matched Zaxnes's while frame 300 matched exactly: the text had expired by then. It cost
+		// 307 differing pixels over 11 rows on every ROM in the suite.
+		vidGuiMsgEna = false;
+		movieSubtitles = false;
 		return ZAX_OK;
 	)
 }
