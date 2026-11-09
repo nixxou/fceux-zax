@@ -83,6 +83,16 @@ const int kMaxRecords = 4096;   // 31 rows x 33 + 128 sprite halves, with room t
 zax_tiles_fn g_sink = nullptr;
 void *g_sink_user = nullptr;
 
+// Whether the nametables are laid out vertically ($2000 = $2800, $2400 = $2C00), which is
+// `NametableMirroring::Vertical` in Zaxnes. FCEUX keeps no mode value a board cannot override --
+// `setmirrorw` and `SetupCartMirroring`'s four-screen arm write `vnapage` directly and leave
+// `setmirror`'s switch untouched -- so the layout is read back from the four pointers themselves,
+// which is true whichever way a board set them.
+bool vertical_mirroring(void)
+{
+	return vnapage[0] == vnapage[2] && vnapage[1] == vnapage[3] && vnapage[0] != vnapage[1];
+}
+
 zax_tile_record g_records[kMaxRecords];
 size_t g_count = 0;
 
@@ -229,6 +239,15 @@ static void zax_tiles_capture_background(int line)
 
 	const uint32 v = zax_row_start;
 	if (((v >> 12) & 0x07) != 1)
+	{
+		return;
+	}
+
+	// The exception of the original (REQ-CORE-037, justification; zax-nes/src/ppu/tiles.rs:227):
+	// no row is captured on line 0 under vertical mirroring. Lot FCEUX-6 step 3 found this
+	// missing on `other/high-hopes.nes`, where FCEUX emitted a 33rd row at y = -1 that Zaxnes
+	// does not -- 32 records of a row the game does not show.
+	if (line == 0 && vertical_mirroring())
 	{
 		return;
 	}
