@@ -176,6 +176,50 @@ int32_t zax_get_sample_rate(void);
 int32_t zax_get_audio(int16_t *out, size_t out_len);
 
 // --------------------------------------------------------------------------------------------
+// Tile records, for Zaxnes's 3D renderer (lot FCEUX-1 step 6 — a prototype)
+//
+// The 3D renderer does not draw the picture above; it needs the 8x8 **tiles** the frame was made
+// of. FCEUX has nothing of the sort, so `zax/zaxtiles.cpp` adds it, following Zaxnes's own
+// capture rules so that the two engines' records are comparable. Read that file for what is
+// exact, what is approximate and what is missing.
+// --------------------------------------------------------------------------------------------
+
+#define ZAX_TILE_MIRROR_H   0x01  // bit 6 of the OAM attribute; never set on a background tile
+#define ZAX_TILE_MIRROR_V   0x02  // bit 7 of the OAM attribute; never set on a background tile
+#define ZAX_TILE_HIDDEN     0x04  // bit 5, "behind the background"; never set on a background tile
+#define ZAX_TILE_BACKGROUND 0x08  // set for a background tile, clear for a sprite
+
+// One 8x8 tile of a frame. The layout is Zaxnes's `TileRecord` field for field.
+typedef struct zax_tile_record {
+    // The sixteen CHR bytes, **flips not applied**: the byte of row r (0 = top) occupies bits
+    // 8r..8r+7, and inside that byte bit 7 is the leftmost pixel. The colour of the source pixel
+    // at (column c, row r) is bit(plane0, 8r+7-c) + 2*bit(plane1, 8r+7-c), 0 being transparent.
+    uint64_t plane0;
+    uint64_t plane1;
+    int16_t x;        // screen x of the top-left pixel: -7..255 background, 0..255 sprite
+    int16_t y;        // screen y of the top-left pixel: -1..238 background, 1..239 sprite
+    int32_t index;    // background: row * 33 + column. Sprite: the OAM number, +64 for the
+                      // lower half of an 8x16 one
+    uint8_t flags;    // the ZAX_TILE_* bits above
+    uint8_t palette;  // sub-palette, 0 to 3
+} zax_tile_record;
+
+// Receives one frame's records, in capture order: chronological by line, and for one band the
+// sprites before the background row. `records` and `palette` are owned by the library and valid
+// only for the duration of the call — copy what you keep. `palette` is the 32 bytes of
+// $3F00-$3F1F, each a NES colour index 0 to 63.
+typedef void (*zax_tiles_fn)(void *user, const zax_tile_record *records, size_t count,
+    const uint8_t *palette);
+
+// Installs (or, with a null sink, removes) the receiver of the frame's tile records. With no sink
+// installed **nothing is captured at all**: the two per-scanline hooks return immediately, so a
+// caller that only wants the picture pays nothing for this.
+void zax_set_tile_sink(zax_tiles_fn sink, void *user);
+
+// Whether a tile sink is installed (1) or not (0).
+int32_t zax_tiles_enabled(void);
+
+// --------------------------------------------------------------------------------------------
 // Savestates
 // --------------------------------------------------------------------------------------------
 

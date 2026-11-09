@@ -47,6 +47,11 @@ extern int RAMInitSeed;
 extern bool vidGuiMsgEna;
 extern bool movieSubtitles;
 
+// The tile-record capture of zax/zaxtiles.cpp. The two per-scanline hooks it exposes are called
+// from ppu.cpp's DoLine; these three bracket the frame.
+void zax_tiles_begin_frame(void);
+void zax_tiles_end_frame(void);
+
 namespace {
 
 bool g_live = false;
@@ -381,7 +386,12 @@ int32_t zax_run_frame(void)
 		int32 *sound = nullptr;
 		int32 sound_len = 0;
 
+		// The capture is bracketed here rather than inside the PPU: begin clears the frame's
+		// records, end hands them to the sink with the palette. Both are cheap no-ops without
+		// a sink installed.
+		zax_tiles_begin_frame();
 		FCEUI_Emulate(&pixels, &sound, &sound_len, 0);
+		zax_tiles_end_frame();
 
 		g_sound = sound;
 		g_sound_len = (sound == nullptr) ? 0 : sound_len;

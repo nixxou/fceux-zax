@@ -132,6 +132,7 @@ add_library(zaxfceux STATIC
     ${ZAX_CORE_INPUT}
     "${CMAKE_CURRENT_SOURCE_DIR}/zaxstubs.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/zaxfceux.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/zaxtiles.cpp"
 )
 
 # `zax/` comes first so that `#include "scmrev.h"` finds zax/scmrev.h (see that file).
@@ -185,6 +186,7 @@ add_library(zaxfceux_linkcheck SHARED
     ${ZAX_CORE_INPUT}
     "${CMAKE_CURRENT_SOURCE_DIR}/zaxstubs.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/zaxfceux.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/zaxtiles.cpp"
 )
 target_include_directories(zaxfceux_linkcheck
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"

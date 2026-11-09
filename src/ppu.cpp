@@ -61,6 +61,13 @@
 #define READPAL(ofs)    (PALRAM[(ofs)] & (GRAYSCALE ? 0x30 : 0xFF))
 #define READUPAL(ofs)   (UPALRAM[(ofs)] & (GRAYSCALE ? 0x30 : 0xFF))
 
+#ifdef ZAX_FCEUX_CORE
+// ZAX: the tile-record capture of zax/zaxtiles.cpp. Declared here rather than in a header so
+// that no FCEUX header carries anything of ours; see the two call sites in DoLine.
+void zax_tiles_capture_sprites(int line);
+void zax_tiles_capture_background(int line);
+#endif
+
 static void FetchSpriteData(void);
 static void RefreshLine(int lastpixel);
 static void RefreshSprites(void);
@@ -1322,6 +1329,18 @@ static void DoLine(void) {
 	int x;
 	uint8 *target = XBuf + ((scanline < 240 ? scanline : 240) << 8);
 	u8* dtarget = XDBuf + ((scanline < 240 ? scanline : 240) << 8);
+
+#ifdef ZAX_FCEUX_CORE
+	// ZAX: the two capture points of zax/zaxtiles.cpp, which builds the 8x8 tile records
+	// Zaxnes's 3D renderer needs and FCEUX has no notion of. Both read PPU state and nothing
+	// else -- no emulation state is touched -- and both return at once when no tile sink is
+	// installed, which is the normal case. They sit at the START of the line, before the CPU is
+	// run for its 256 dots, because that is the moment Zaxnes captures at
+	// (zax-nes/src/ppu/tiles.rs:124-145); sprites come before the background row of the same
+	// band, as REQ-CORE-044 requires.
+	zax_tiles_capture_sprites(scanline);
+	zax_tiles_capture_background(scanline);
+#endif
 
 	if (MMC5Hack) MMC5_hb(scanline);
 
