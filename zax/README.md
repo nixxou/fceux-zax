@@ -111,6 +111,29 @@ ROM sets — `mmc5test` (both versions), `exram/mmc5exram.nes` and `other/firefl
 implemented to the requirement and measured to break nothing, but unproven in use. That is stated
 here rather than dressed up.
 
+### Battery-backed save memory (lot FCEUX-23 step 3)
+
+`zax_battery_ram_size`, `zax_get_battery_ram` and `zax_set_battery_ram`, added to the C API —
+**the only change of that lot, and it adds no patch to any FCEUX file**: all three live in
+`zax/zaxfceux.cpp` and read the globals FCEUX already exports.
+
+Zaxnes's `Engine` trait carries battery RAM, because a host that does not persist a game's save
+loses the player's progress, and the C API had no way to reach it: FCEUX only ever reads and
+writes a `.sav` **file**, from `FCEU_LoadGameSave`/`FCEU_SaveGameSave` (`src/cart.cpp:539-590`),
+and the fork's build has no filesystem path to put one on.
+
+The three calls hand over the bytes of that file without the file: the `SaveGame` buffers of
+`currCartInfo`, concatenated in order, which is exactly what `FCEU_SaveGameSave` writes and what
+`movie.cpp:992-1030` reads and writes for a movie's save-RAM block. So the layout is FCEUX's own
+in two existing places, not a third invention.
+
+Two limits, stated rather than worked around:
+
+* `currCartInfo` is set by the iNES loader (`src/ines.cpp:1108`) and **not** by the UNIF one, so
+  the three answer only for iNES / NES 2.0 images. Every ROM Zaxnes loads is one.
+* a restore demands **exactly** the length the board registered. A save of another length belongs
+  to another board, and writing its first bytes would corrupt the game rather than refuse it.
+
 ## What is in this directory
 
 | File | What it is |

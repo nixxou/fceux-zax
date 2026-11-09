@@ -252,6 +252,34 @@ int32_t zax_read_memory(uint16_t address);
 // Writes one byte of the CPU address space as the CPU would, side effects included.
 int32_t zax_write_memory(uint16_t address, uint8_t value);
 
+// --------------------------------------------------------------------------------------------
+// Battery-backed save memory
+// --------------------------------------------------------------------------------------------
+//
+// The same bytes, in the same order, that FCEU_SaveGameSave writes to a `.sav` file
+// (cart.cpp:539-562): the SaveGame buffers of the current cart, concatenated. A host that
+// persists a game's save therefore reads and writes exactly what FCEUX itself would, and none of
+// the three calls touches a file.
+//
+// `currCartInfo` is set by the iNES loader (ines.cpp:1108); a UNIF image leaves it as the last
+// value, so these three answer only for iNES/NES 2.0 images, which is what every ROM Zaxnes
+// loads is. That restriction is stated rather than worked around.
+
+// Bytes the current cart's battery-backed memory occupies, 0 when it has none: no ROM loaded, no
+// battery, or no buffer registered by the board. Negative on error.
+int32_t zax_battery_ram_size(void);
+
+// Copies the battery-backed memory into `out`. Returns the number of bytes written, 0 when the
+// cart has none, ZAX_ERR_BUFFER_TOO_SMALL when `out_len` is below zax_battery_ram_size(), or
+// another negative error.
+int32_t zax_get_battery_ram(uint8_t *out, size_t out_len);
+
+// Restores battery-backed memory saved by zax_get_battery_ram. `data_len` must equal
+// zax_battery_ram_size() exactly, so that a save belonging to another board is refused rather
+// than half-applied; ZAX_ERR_BAD_ARGUMENT otherwise. Returns the number of bytes written, or 0
+// when the cart has no battery, in which case nothing is written.
+int32_t zax_set_battery_ram(const uint8_t *data, size_t data_len);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

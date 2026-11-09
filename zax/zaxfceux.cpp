@@ -29,6 +29,7 @@
 #include "ppu.h"
 #include "debug.h"
 #include "movie.h"
+#include "cart.h"
 
 #include "zaxfceux.h"
 
@@ -691,5 +692,136 @@ int32_t zax_write_memory(uint16_t address, uint8_t value)
 		// register switches banks, which is what a cheat or a Lua poke is asking for.
 		BWrite[address](address, value);
 		return ZAX_OK;
+	)
+}
+
+// --------------------------------------------------------------------------------------------
+// Battery-backed save memory
+// --------------------------------------------------------------------------------------------
+//
+// The bytes of a `.sav` file, without a file: FCEU_SaveGameSave concatenates the current cart's
+// SaveGame buffers (cart.cpp:539-562) and these three do the same in memory. movie.cpp's
+// `write32le(currCartInfo->battery)` / per-buffer loop (movie.cpp:992-1030) is the same walk, so
+// the layout is FCEUX's own in two places already.
+
+namespace {
+
+// Total length of the current cart's save buffers, and whether it has a battery at all.
+// `currCartInfo` is only ever set by the iNES loader, so a null one means "nothing to save".
+size_t zax_battery_len(void)
+{
+	if (currCartInfo == nullptr || !currCartInfo->battery)
+	{
+		return 0;
+	}
+
+	size_t total = 0;
+	for (size_t i = 0; i < currCartInfo->SaveGame.size(); i++)
+	{
+		if (currCartInfo->SaveGame[i].bufptr != nullptr)
+		{
+			total += currCartInfo->SaveGame[i].buflen;
+		}
+	}
+	return total;
+}
+
+} // namespace
+
+int32_t zax_battery_ram_size(void)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (GameInfo == nullptr)
+	{
+		return 0;
+	}
+
+	ZAX_GUARD(
+		return static_cast<int32_t>(zax_battery_len());
+	)
+}
+
+int32_t zax_get_battery_ram(uint8_t *out, size_t out_len)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (out == nullptr)
+	{
+		return ZAX_ERR_BAD_ARGUMENT;
+	}
+	if (GameInfo == nullptr)
+	{
+		return 0;
+	}
+
+	ZAX_GUARD(
+		const size_t needed = zax_battery_len();
+		if (needed == 0)
+		{
+			return 0;
+		}
+		if (out_len < needed)
+		{
+			return ZAX_ERR_BUFFER_TOO_SMALL;
+		}
+
+		size_t at = 0;
+		for (size_t i = 0; i < currCartInfo->SaveGame.size(); i++)
+		{
+			if (currCartInfo->SaveGame[i].bufptr != nullptr)
+			{
+				memcpy(out + at, currCartInfo->SaveGame[i].bufptr,
+					currCartInfo->SaveGame[i].buflen);
+				at += currCartInfo->SaveGame[i].buflen;
+			}
+		}
+		return static_cast<int32_t>(at);
+	)
+}
+
+int32_t zax_set_battery_ram(const uint8_t *data, size_t data_len)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (data == nullptr)
+	{
+		return ZAX_ERR_BAD_ARGUMENT;
+	}
+	if (GameInfo == nullptr)
+	{
+		return 0;
+	}
+
+	ZAX_GUARD(
+		const size_t needed = zax_battery_len();
+		if (needed == 0)
+		{
+			return 0;
+		}
+		// Exactly, not "at least": a save of the wrong length belongs to another board, and
+		// applying its first bytes would corrupt the game rather than refuse it.
+		if (data_len != needed)
+		{
+			return ZAX_ERR_BAD_ARGUMENT;
+		}
+
+		size_t at = 0;
+		for (size_t i = 0; i < currCartInfo->SaveGame.size(); i++)
+		{
+			if (currCartInfo->SaveGame[i].bufptr != nullptr)
+			{
+				memcpy(currCartInfo->SaveGame[i].bufptr, data + at,
+					currCartInfo->SaveGame[i].buflen);
+				at += currCartInfo->SaveGame[i].buflen;
+			}
+		}
+		return static_cast<int32_t>(at);
 	)
 }
