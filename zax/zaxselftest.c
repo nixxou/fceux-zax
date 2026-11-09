@@ -9,6 +9,10 @@
  *
  *     zaxfceux_selftest                 -> create, version, destroy
  *     zaxfceux_selftest <rom> [frames]  -> load it, run it, print digests of what came out
+ *
+ * The digests are comparable with `zax-fceux`'s own test on the Rust side, which hashes the same
+ * bytes the same way: FNV-1a over the frame's palette indices, the frame's emphasis bits and the
+ * frame's samples as little-endian int16.
  */
 
 #include <stdio.h>
@@ -17,22 +21,44 @@
 
 #include "zaxfceux.h"
 
+/* FNV-1a's offset basis and prime. */
+#define FNV_OFFSET 14695981039346656037ULL
+#define FNV_PRIME  1099511628211ULL
+
 static void on_log(void *user, const char *text)
 {
 	(void)user;
 	printf("[core] %s\n", text);
 }
 
-/* FNV-1a, so a run can be compared with another run without pulling in a hash library. */
 static unsigned long long digest(const unsigned char *data, size_t len, unsigned long long h)
 {
 	size_t i;
 	for (i = 0; i < len; i++)
 	{
 		h ^= data[i];
-		h *= 1099511628211ULL;
+		h *= FNV_PRIME;
 	}
 	return h;
+}
+
+/* The basename of a path. FCEUX reports this name and uses it, with the image's MD5, against its
+ * own cartridge database; passing the whole path would make the digests depend on where the file
+ * happens to sit, and so comparable with nobody else's. */
+static const char *basename_of(const char *path)
+{
+	const char *base = path;
+	const char *scan;
+
+	for (scan = path; *scan != 0; scan++)
+	{
+		if (*scan == '/' || *scan == 92)
+		{
+			base = scan + 1;
+		}
+	}
+
+	return base;
 }
 
 #define CHECK(call)                                                      \
@@ -50,9 +76,9 @@ int main(int argc, char **argv)
 	static unsigned char pixels[256 * 240];
 	static unsigned char emphasis[256 * 240];
 	static short samples[4096];
-	unsigned long long pixel_hash = 1469598103934665603ULL;
-	unsigned long long audio_hash = 1469598103934665603ULL;
-	unsigned long long emphasis_hash = 1469598103934665603ULL;
+	unsigned long long pixel_hash = FNV_OFFSET;
+	unsigned long long audio_hash = FNV_OFFSET;
+	unsigned long long emphasis_hash = FNV_OFFSET;
 	long long total_samples = 0;
 	unsigned char *image = NULL;
 	size_t image_len = 0;
@@ -116,7 +142,7 @@ int main(int argc, char **argv)
 
 	CHECK(zax_set_sample_rate(48000));
 	CHECK(zax_set_ram_init(ZAX_RAM_INIT_DEFAULT, 0));
-	CHECK(zax_load_rom(image, image_len, argv[1]));
+	CHECK(zax_load_rom(image, image_len, basename_of(argv[1])));
 	printf("loaded: has_rom=%d region=%d\n", (int)zax_has_rom(), (int)zax_get_region());
 	CHECK(zax_reset());
 
@@ -159,7 +185,11 @@ int main(int argc, char **argv)
 	printf("state: hint=%d written=%lu\n", (int)hint, (unsigned long)state_len);
 
 	CHECK(zax_get_frame_indices(pixels, sizeof(pixels)));
-	pixel_hash = digest(pixels, sizeof(pixels), 1469598103934665603ULL);
+	pixel_hash = digest(pixels, sizeof(pixels), FNV_OFFSET);
+
+	/* A sentinel in work RAM, so the check below cannot pass by doing nothing: on a game whose
+	 * picture is still -- and nestest's menu is -- comparing two frames would prove nothing. */
+	CHECK(zax_write_memory(0x0010, 0x5A));
 
 	for (frame = 0; frame < 10; frame++)
 	{
@@ -168,9 +198,10 @@ int main(int argc, char **argv)
 
 	CHECK(zax_load_state(state, state_len));
 	CHECK(zax_get_frame_indices(emphasis, sizeof(emphasis)));
-	printf("state round trip: %s\n",
-		digest(emphasis, sizeof(emphasis), 1469598103934665603ULL) == pixel_hash
-			? "the picture came back" : "DIFFERENT");
+	got = zax_read_memory(0x0010);
+	printf("state round trip: picture %s, sentinel %s\n",
+		digest(emphasis, sizeof(emphasis), FNV_OFFSET) == pixel_hash ? "came back" : "DIFFERENT",
+		got != 0x5A ? "was rolled back" : "SURVIVED (the state did not load)");
 
 	/* Memory. $0000 is work RAM, so a write there must read back. */
 	CHECK(zax_write_memory(0x0010, 0xA5));

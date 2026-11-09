@@ -36,6 +36,17 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
+# MSVC's C runtime, statically by default. Zaxnes links it statically on purpose -- so that no
+# VCRUNTIME140.dll or UCRT redistributable has to sit beside zaxnes.exe -- and a static library
+# built the other way does not link with it: the objects ask for the `__imp_*` import symbols of
+# the dynamic CRT, which the static one does not provide, and the result is a wall of
+# forty-odd LNK2019s on `toupper`, `realloc`, `fgets` and friends. Turn this off to build a
+# library for a host that links the CRT dynamically.
+option(ZAX_MSVC_STATIC_RUNTIME "Link the MSVC C runtime statically (/MT), matching Zaxnes" ON)
+if(MSVC AND ZAX_MSVC_STATIC_RUNTIME)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 set(FCEUX_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 
 # ---------------------------------------------------------------------------------------------
