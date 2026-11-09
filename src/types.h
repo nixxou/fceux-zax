@@ -144,7 +144,11 @@ typedef uint32_t uint32;
 
 #endif
 
-#if defined(WIN32) && !defined(__QT_DRIVER__) && !defined(__WIN_DRIVER__)
+// ZAX: the core-only library of zax/ is a third kind of host beside the Qt and the old Windows
+// drivers, and on Windows it was silently being given the second one: WIN32 is defined by any
+// MSVC build, so without this the whole GUI branch of fceu.cpp, input.cpp, state.cpp and
+// video.cpp compiled in and called back into dialogs that do not exist.
+#if defined(WIN32) && !defined(__QT_DRIVER__) && !defined(__WIN_DRIVER__) && !defined(ZAX_FCEUX_CORE)
 #define  __WIN_DRIVER__
 #endif
 

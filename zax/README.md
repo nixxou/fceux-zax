@@ -1,0 +1,84 @@
+# `zax/` — FCEUX's emulation core as a library for Zaxnes
+
+This is a fork of [FCEUX](https://github.com/TASEmulators/fceux), made for
+[Zaxnes](https://github.com/) — an NES emulator that renders games in 3D — so that FCEUX can be
+offered as a **second emulation engine** beside Zaxnes's own core, chosen per game.
+
+Nothing in `src/` changes behaviour. Everything new is in this directory, and the two patched
+FCEUX files are patched only so that the core can be compiled **without any driver at all**.
+
+## Licence
+
+FCEUX is **GPL-2.0-or-later**; every FCEUX copyright header is kept as it was. The files added in
+`zax/` are likewise GPL-2.0-or-later and carry that notice. Zaxnes itself is GPL-3.0-only, and
+GPL-2.0-**or-later** may be used under GPL-3.0, so the combined work is GPL-3.0 — which is the
+same answer whether the library is linked statically or dynamically.
+
+Distributing the library with Zaxnes therefore requires the **complete corresponding source of
+this fork** to travel with it (offered alongside the binary, under the same terms). That is the
+whole point of keeping FCEUX's history intact here: every change of ours is a reviewable diff on
+top of upstream.
+
+    git diff <upstream-base>..zax
+
+## What was changed, and why
+
+Two files in `src/`, thirteen added lines in total, both marked with a `// ZAX:` comment:
+
+| File | Change | Why |
+|---|---|---|
+| `src/types.h:147` | adds `&& !defined(ZAX_FCEUX_CORE)` to the condition that auto-defines `__WIN_DRIVER__` | `WIN32` is defined by any MSVC build, so without this the whole **Windows GUI** branch of `fceu.cpp`, `input.cpp`, `state.cpp` and `video.cpp` compiled into the "no GUI" library and called into dialogs that do not exist |
+| `src/fceu.cpp:78` | a `ZAX_FCEUX_CORE` branch in the driver-header `#if`, taking `driver.h` and `extern int pal_emulation` directly | every other build includes one of `drivers/{win,Qt,sdl}`'s headers there; this is what lets `fceu.cpp` compile with none of them. `driver.h` and `pal_emulation` are the only two things it was getting through that include and nowhere else |
+
+Nothing else in FCEUX is touched. In particular the CPU, both PPUs, the APU, the ~270 boards,
+cartridge loading, save-states and movie playback are byte-for-byte upstream's.
+
+## What is in this directory
+
+| File | What it is |
+|---|---|
+| `CMakeLists.txt` | builds the core alone as the static library `zaxfceux` — no Qt, no SDL, no Lua, no GUI, no debugger windows, no netplay transport, no AVI |
+| `zaxfceux.h` / `zaxfceux.cpp` | the C ABI Zaxnes calls, and the only surface it may use: no C++ type and no exception crosses it, every buffer comes with its length |
+| `zaxstubs.cpp` | the driver side of `src/driver.h` — the `FCEUD_*` functions and the handful of driver-owned globals (`pal_emulation`, `dendy`, `turbo`, …) that the core reads and writes |
+| `scmrev.h` | stands in for the revision header `scripts/genGitHdr.bat` generates, so the build is reproducible and patches no FCEUX file to get there |
+| `build-msvc.cmd`, `build-linux.sh` | the documented build commands |
+| `zaxselftest.c` | a C program that links the library, which also proves the header is usable from C |
+
+## Building
+
+Nothing is downloaded and no submodule is needed. zlib is the core's one real dependency
+(savestate compression, `.gz` ROMs, PNG screenshots): the system zlib is used when CMake finds
+one, otherwise the copy FCEUX already vendors in `src/drivers/win/zlib` (1.1.4), exactly as
+upstream's own CMake does.
+
+**Windows x64 (MSVC)** — needs Visual Studio 2022 with the C++ and "CMake tools" components;
+the script finds CMake, Ninja and `vcvars64.bat` inside it:
+
+    zax\build-msvc.cmd                  rem -> build-msvc\zaxfceux.lib
+
+**Linux x64 (g++)**:
+
+    sh zax/build-linux.sh               # -> build-linux/libzaxfceux.a
+
+Both were built from a clean build directory with exactly those commands (MSVC 14.43, CMake
+3.30.5, Ninja; g++ 13.3, CMake 3.28.3, Ubuntu 24.04).
+
+### Why static, and the `linkcheck` target
+
+A static archive is what Rust links most simply, there is no DLL to ship beside the executable,
+no `__declspec(dllexport)` on every entry point, and no loader-path problem on Android or
+PortMaster later. FCEUX keeps the whole machine in file-scope globals, so there is one instance
+per process either way and a shared object would buy no isolation.
+
+But a static archive only resolves the objects something happens to reference, which is how a
+whole set of missing driver stubs stayed invisible here at first. So the build also produces
+`zaxfceux_linkcheck`, a **shared** library from the same sources (`-Wl,--no-undefined` on Linux,
+`WINDOWS_EXPORT_ALL_SYMBOLS` on Windows): a shared object must resolve every symbol of every
+object it contains, which is the real completeness proof. It is built and thrown away; what
+Zaxnes links is the static `zaxfceux`.
+
+## One instance per process
+
+FCEUX keeps `GameInfo`, `RAM`, `PPU[]`, `XBuf`, the sound buffers and every board's state in
+file-scope globals. The C API enforces what that implies rather than hoping for it: `create`
+refuses a second live instance, and the Rust wrapper's handle is deliberately not `Sync`.

@@ -75,6 +75,14 @@ extern void RefreshThrottleFPS();
 #include "drivers/win/ramwatch.h"
 #include "drivers/win/memwatch.h"
 #include "drivers/win/tracer.h"
+#elif defined(ZAX_FCEUX_CORE)
+// ZAX: the core-only library of zax/ has no driver header. The two things fceu.cpp was getting
+// through that include and nowhere else are taken here instead: `driver.h`, which every driver
+// header pulls in on its way, and `pal_emulation`, a variable each driver declares and defines
+// for itself (drivers/{sdl,Qt,win}/main.h) while the core reads and writes it in FCEUI_GetRegion
+// and FCEUI_SetRegion. zax/zaxstubs.cpp is where this build defines it.
+#include "driver.h"
+extern int pal_emulation;
 #else
 #ifdef __QT_DRIVER__
 #include "drivers/Qt/sdl.h"
