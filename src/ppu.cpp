@@ -63,9 +63,19 @@
 
 #ifdef ZAX_FCEUX_CORE
 // ZAX: the tile-record capture of zax/zaxtiles.cpp. Declared here rather than in a header so
-// that no FCEUX header carries anything of ours; see the two call sites in DoLine.
+// that no FCEUX header carries anything of ours; see the call sites in DoLine.
 void zax_tiles_capture_sprites(int line);
-void zax_tiles_capture_background(int line);
+void zax_tiles_end_line(int line);
+// ZAX: the shadow of RefreshAddr the background capture reads. It is RefreshAddr shorn of the
+// three things that belong to the *next* line and not to the row being drawn -- the fetch
+// pipeline's coarse-X increments, Fixit1's vertical increment and Fixit2's horizontal reload --
+// which is Zaxnes's `v_row_start` / `v_row_next` pair (AMD-021 R2-005, zax-nes/src/ppu/mod.rs).
+// A CPU $2006 or $2007 access reaches the row of the line it is made in, so it writes both;
+// Fixit2 writes only `zax_row_next`; Fixit1 and the pipeline write neither; and
+// zax_tiles_end_line moves one into the other once the line is over. Two plain stores a site,
+// no branch and no call, so the cost with the capture off is not measurable.
+extern uint32 zax_row_start;
+extern uint32 zax_row_next;
 #endif
 
 static void FetchSpriteData(void);
@@ -840,11 +850,21 @@ static DECLFR(A2007) {
 				} else
 					rad += 0x1000;
 				RefreshAddr = rad;
+#ifdef ZAX_FCEUX_CORE
+				// ZAX: this branch is the *fetch pipeline's own* vertical increment, which a
+				// $2007 access borrows while rendering. R2-005 and Q-137 hold it out of the row
+				// captured for the line the access is made in and let it reach the next line's,
+				// exactly as Fixit1 + Fixit2 are handled above: zax_row_next only.
+				zax_row_next = RefreshAddr;
+#endif
 			} else {
 				if (INC32)
 					RefreshAddr += 32;
 				else
 					RefreshAddr++;
+#ifdef ZAX_FCEUX_CORE
+				zax_row_start = zax_row_next = RefreshAddr;	// ZAX: a CPU step, this line's row
+#endif
 			}
 			if (PPU_hook) PPU_hook(RefreshAddr & 0x3fff);
 		}
@@ -950,6 +970,9 @@ static DECLFW(B2006) {
 		TempAddr |= V;
 
 		RefreshAddr = TempAddr;
+#ifdef ZAX_FCEUX_CORE
+		zax_row_start = zax_row_next = RefreshAddr;	// ZAX: reaches this line's row (R2-005)
+#endif
 		DummyRead = 1;
 		if (PPU_hook)
 			PPU_hook(RefreshAddr);
@@ -1003,6 +1026,12 @@ static DECLFW(B2007) {
 			RefreshAddr += 32;
 		else
 			RefreshAddr++;
+#ifdef ZAX_FCEUX_CORE
+		// ZAX: a $2007 *write* takes the PPUCTRL step on every line in FCEUX, fetching or not --
+		// there is no pipeline branch here, unlike A2007 -- so this is always a CPU step and
+		// always reaches the row of the line it is made in (R2-005).
+		zax_row_start = zax_row_next = RefreshAddr;
+#endif
 		if (PPU_hook)
 			PPU_hook(RefreshAddr & 0x3fff);
 	}
@@ -1296,6 +1325,10 @@ static INLINE void Fixit2(void) {
 		rad &= 0xFBE0;
 		rad |= TempAddr & 0x041f;
 		RefreshAddr = rad;
+#ifdef ZAX_FCEUX_CORE
+		// ZAX: the horizontal reload belongs to the next line's row, not to this one's (R2-005).
+		zax_row_next = RefreshAddr;
+#endif
 	}
 }
 
@@ -1331,15 +1364,15 @@ static void DoLine(void) {
 	u8* dtarget = XDBuf + ((scanline < 240 ? scanline : 240) << 8);
 
 #ifdef ZAX_FCEUX_CORE
-	// ZAX: the two capture points of zax/zaxtiles.cpp, which builds the 8x8 tile records
-	// Zaxnes's 3D renderer needs and FCEUX has no notion of. Both read PPU state and nothing
-	// else -- no emulation state is touched -- and both return at once when no tile sink is
-	// installed, which is the normal case. They sit at the START of the line, before the CPU is
-	// run for its 256 dots, because that is the moment Zaxnes captures at
-	// (zax-nes/src/ppu/tiles.rs:124-145); sprites come before the background row of the same
-	// band, as REQ-CORE-044 requires.
+	// ZAX: the sprite capture of zax/zaxtiles.cpp, which with zax_tiles_end_line below builds the
+	// 8x8 tile records Zaxnes's 3D renderer needs and FCEUX has no notion of. It reads PPU state
+	// and nothing else -- no emulation state is touched -- and returns at once when no tile sink
+	// is installed, which is the normal case. It sits at the START of the line, before the CPU is
+	// run, because that is where Zaxnes's `begin_capture_line` sits (dot 1,
+	// zax-nes/src/ppu/tiles.rs:124); the background row goes at the END of the line (R2-005), so
+	// the sprites of a band still come before the background row of the same line
+	// (REQ-CORE-044).
 	zax_tiles_capture_sprites(scanline);
-	zax_tiles_capture_background(scanline);
 #endif
 
 	if (MMC5Hack) MMC5_hb(scanline);
@@ -1417,6 +1450,17 @@ static void DoLine(void) {
 		ResetRL(XBuf + (scanline << 8));
 	}
 	X6502_Run(16);
+
+#ifdef ZAX_FCEUX_CORE
+	// ZAX: the background row of the line that has just finished, and the moment `zax_row_next`
+	// becomes `zax_row_start`. It is HERE and not at the top of the function because AMD-021
+	// R2-005 has the row of line L show the state left by every CPU write made during line L,
+	// and the sixteen dots above are the last of that line (FCEUX increments `scanline` before
+	// running them). Zaxnes's `end_capture_line` sits at the same place: the last dot of the
+	// line, after `run_render_dot` and before `v_row_start = v_row_next`
+	// (zax-nes/src/ppu/mod.rs:1125-1131).
+	zax_tiles_end_line(scanline - 1);
+#endif
 }
 
 #define V_FLIP  0x80
@@ -1842,6 +1886,12 @@ int FCEUPPU_Loop(int skip) {
 			X6502_Run(85 - 16);
 			if (ScreenON || SpriteON) {
 				RefreshAddr = TempAddr;
+#ifdef ZAX_FCEUX_CORE
+				// ZAX: the vertical reload of the pre-render line, which captures nothing, so
+				// it may as well reach both row fields at once -- which is what Zaxnes's
+				// `transfer_address_y` does.
+				zax_row_start = zax_row_next = RefreshAddr;
+#endif
 				if (PPU_hook) PPU_hook(RefreshAddr & 0x3fff);
 			}
 

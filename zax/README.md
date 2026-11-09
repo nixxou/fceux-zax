@@ -25,18 +25,46 @@ top of upstream.
 
 ## What was changed, and why
 
-Three files in `src/`, **51 added lines** in total, every change marked with a `// ZAX:` comment:
+Three files in `src/`, **101 added lines** in total, every change marked with a `// ZAX:` comment:
 
 | File | Change | Why |
 |---|---|---|
 | `src/types.h:147` | adds `&& !defined(ZAX_FCEUX_CORE)` to the condition that auto-defines `__WIN_DRIVER__` | `WIN32` is defined by any MSVC build, so without this the whole **Windows GUI** branch of `fceu.cpp`, `input.cpp`, `state.cpp` and `video.cpp` compiled into the "no GUI" library and called into dialogs that do not exist |
 | `src/fceu.cpp:78` | a `ZAX_FCEUX_CORE` branch in the driver-header `#if`, taking `driver.h` and `extern int pal_emulation` directly | every other build includes one of `drivers/{win,Qt,sdl}`'s headers there; this is what lets `fceu.cpp` compile with none of them. `driver.h` and `pal_emulation` are the only two things it was getting through that include and nowhere else |
 | `src/fceu.cpp:437` | a consumed-once `FCEUFILE *zax_rom_override`, checked where `FCEUI_LoadGameVirtual` opens its path | Zaxnes hands the core ROM **bytes**, never a path — it has already read, decompressed and possibly patched the image. Everything after that one point, including the `FCEU_fclose` that takes ownership, is FCEUX's own load path untouched |
-| `src/ppu.cpp:1322` | two calls into `zax/zaxtiles.cpp` at the start of each rendered line, and their declarations | the tile-record capture Zaxnes's 3D renderer needs and FCEUX has no notion of. Both read PPU state only, touch no emulation state, and return at once when no tile sink is installed — which is the default |
+| `src/ppu.cpp` (7 places) | the tile capture's two call sites in `DoLine` — the sprites at the start of the line, the background row at the end — plus five one-line updates of the `zax_row_start` / `zax_row_next` pair, and the declarations of all of it | the tile-record capture Zaxnes's 3D renderer needs and FCEUX has no notion of. The two calls read PPU state only, touch no emulation state, and return at once when no tile sink is installed — which is the default. See the next section for the pair |
 
 Nothing else in FCEUX is touched. In particular the CPU, both PPUs, the APU, the ~270 boards,
 cartridge loading, save-states and movie playback are byte-for-byte upstream's — the `ppu.cpp`
-change adds two calls and removes nothing.
+change adds calls and assignments to two variables of ours, and removes nothing. The proof is
+that `zaxselftest` reports the same digests it reported before the change: on `nestest.nes` over
+60 frames, pixels `e455081e6a3eefe9`, emphasis `d395e456e4e72325`, audio `7fc10a9ce4ed8fcd` over
+47 917 samples, on Windows and on Linux.
+
+### `zax_row_start` / `zax_row_next` (lot FCEUX-6 step 2)
+
+The capture needs the scroll address **the row being drawn was read with**, which AMD-021 R2-005
+defines as the internal address at the *end* of the line: a `$2006` write made during line L
+reaches the row of line L itself, while the vertical increment and the horizontal reload at the
+end of the line only reach line L + 1. FCEUX's `RefreshAddr` cannot answer that — the fetch
+pipeline's coarse-X increments, `Fixit1`'s vertical increment and `Fixit2`'s horizontal reload all
+land in it — so the fork keeps a shadow pair beside it, defined in `zax/zaxtiles.cpp` and written
+from `src/ppu.cpp`:
+
+| Where | What it writes | Why |
+|---|---|---|
+| `B2006` second write | both | a CPU write reaches the row of the line it is made in |
+| `B2007` | both | FCEUX takes the plain PPUCTRL step here on every line, fetching or not, so it is always a CPU step |
+| `A2007`, the non-fetching branch | both | likewise |
+| `A2007`, the fetching branch | `zax_row_next` only | this is the *fetch pipeline's own* vertical increment that a `$2007` access borrows while rendering; R2-005 and Q-137 hold it out of the row of the line the access is made in |
+| `Fixit2` | `zax_row_next` only | the horizontal reload belongs to the next line's row |
+| `Fixit1`, and `pputile.inc`'s coarse-X | neither | the end-of-line vertical increment and the pipeline's own walk along the line |
+| end of `DoLine` | `zax_row_start = zax_row_next` | the line is over |
+
+That is `zax-nes`'s `v_row_start` / `v_row_next` pair under another name, maintained by the same
+rules, and it is what makes the two engines' background rows land on the same lines. Two plain
+stores a site, no branch and no call, so a build with the capture switched off pays nothing
+measurable for it.
 
 ## What is in this directory
 
@@ -44,7 +72,7 @@ change adds two calls and removes nothing.
 |---|---|
 | `CMakeLists.txt` | builds the core alone as the static library `zaxfceux` — no Qt, no SDL, no Lua, no GUI, no debugger windows, no netplay transport, no AVI |
 | `zaxfceux.h` / `zaxfceux.cpp` | the C ABI Zaxnes calls, and the only surface it may use: no C++ type and no exception crosses it, every buffer comes with its length |
-| `zaxtiles.cpp` | the tile-record capture (lot FCEUX-1 step 6): the 8x8 records Zaxnes's 3D renderer needs, built by following Zaxnes's own capture rules |
+| `zaxtiles.cpp` | the tile-record capture: the 8x8 records Zaxnes's 3D renderer needs, built by following Zaxnes's own capture rules, and the `zax_row_start` / `zax_row_next` pair `src/ppu.cpp` maintains for it |
 | `zaxstubs.cpp` | the driver side of `src/driver.h` — the `FCEUD_*` functions and the handful of driver-owned globals (`pal_emulation`, `dendy`, `turbo`, …) that the core reads and writes |
 | `scmrev.h` | stands in for the revision header `scripts/genGitHdr.bat` generates, so the build is reproducible and patches no FCEUX file to get there |
 | `build-msvc.cmd`, `build-linux.sh` | the documented build commands |

@@ -29,15 +29,27 @@
 //   * **sprites** at the *start* of a visible line when `(line & 7) == 7`: every OAM entry whose
 //     8-pixel band starts in `line / 8`, all 64 of them — the eight-per-line hardware limit is
 //     deliberately not applied, which is what stops 3D sprites flickering (REQ-CORE-041);
-//   * **the background row** at the *start* of a visible line whose fine Y scroll is 1, 33 tiles
+//   * **the background row** at the *end* of a visible line whose fine Y scroll is 1, 33 tiles
 //     of it, at `y = line - 1` (REQ-CORE-037, REQ-CORE-038, R2-005);
-//   * sprites before the background row of the same band (REQ-CORE-044).
+//   * sprites before the background row of the same line (REQ-CORE-044).
+//
+// THE SCROLL THE ROW IS READ WITH (lot FCEUX-6 step 2)
+//
+// AMD-021 R2-005: the row of line L is the left-edge shadow of the internal address at the **end**
+// of line L, so a `$2006` write made during line L reaches the row of line L itself, while the
+// vertical increment and the horizontal reload at the end of the line only reach line L + 1.
+// FCEUX's `RefreshAddr` cannot answer that question on its own: the fetch pipeline increments its
+// coarse X as it walks the line, `Fixit1` adds the vertical increment and `Fixit2` reloads the
+// horizontal half, and all three land in it. So `src/ppu.cpp` keeps the pair `zax_row_start` /
+// `zax_row_next` beside it — Zaxnes's own two fields, maintained by the same rules — and this file
+// reads `zax_row_start`. Five one-line hooks in `ppu.cpp` do it; `zax/README.md` lists them.
+//
+// Lot FCEUX-1's prototype read `RefreshAddr` at the START of the line instead, which is the value
+// of the row **before** any write made during the line. That is the "mid-frame scroll" item of
+// `docs/review/FCEUX-ENGINE.md` §6, and it was the single largest source of differing records.
 //
 // WHAT IS EXACT, WHAT IS APPROXIMATE, WHAT IS MISSING — see `docs/review/FCEUX-ENGINE.md` in the
-// Zaxnes repository. In short: the geometry, the planes, the palettes and the flags are exact for
-// a board whose banks do not move inside a line; the old PPU works per line, so a tile crossing a
-// mid-line CHR switch is read with whichever bank the capture moment sees; and MMC5 extended
-// attributes, the widescreen fields and the margin decoder are not attempted at all.
+// Zaxnes repository.
 
 #include <cstring>
 
@@ -53,8 +65,13 @@
 extern uint8 PALRAM[0x20];
 extern uint8 UPALRAM[0x03];
 extern uint8 SPRAM[0x100];
-extern uint32 RefreshAddr;
 extern uint8 XOffset;
+
+// The two row-address fields `src/ppu.cpp` maintains beside `RefreshAddr`, which are Zaxnes's
+// `v_row_start` and `v_row_next` (AMD-021 R2-005; see the header comment and `zax/README.md`).
+// They are defined here, not there, so that the whole of the capture's state lives in this file.
+uint32 zax_row_start = 0;
+uint32 zax_row_next = 0;
 
 namespace {
 
@@ -201,15 +218,16 @@ void zax_tiles_capture_sprites(int line)
 	}
 }
 
-// The 33-tile background row owed by `line`, at its start, when the fine Y scroll is 1.
-void zax_tiles_capture_background(int line)
+// The 33-tile background row owed by `line`, when the fine Y scroll of its row address is 1.
+// Called from zax_tiles_end_line, which is the last thing DoLine does (R2-005).
+static void zax_tiles_capture_background(int line)
 {
 	if (g_sink == nullptr || !(PPU[1] & 0x08) || line < 0 || line >= kVisibleLines)
 	{
 		return;
 	}
 
-	const uint32 v = RefreshAddr;
+	const uint32 v = zax_row_start;
 	if (((v >> 12) & 0x07) != 1)
 	{
 		return;
@@ -258,6 +276,18 @@ void zax_tiles_capture_background(int line)
 
 		add(plane0, plane1, x, y, (row_index * kColumns) + k, ZAX_TILE_BACKGROUND, palette);
 	}
+}
+
+// The last thing DoLine does: the background row owed by the line that has just finished, then
+// `zax_row_next` becomes `zax_row_start` — which is Zaxnes's own order at the last dot of a line
+// (`end_capture_line` then `v_row_start = v_row_next`, zax-nes/src/ppu/mod.rs:1125-1131).
+//
+// The move happens whether or not a sink is installed, so that the pair is right the moment one
+// is: two stores a line, which is nothing.
+void zax_tiles_end_line(int line)
+{
+	zax_tiles_capture_background(line);
+	zax_row_start = zax_row_next;
 }
 
 void zax_tiles_end_frame(void)
