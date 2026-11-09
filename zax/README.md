@@ -67,6 +67,50 @@ rules, and it is what makes the two engines' background rows land on the same li
 stores a site, no branch and no call, so a build with the capture switched off pays nothing
 measurable for it.
 
+### The MMC5 (lot FCEUX-6 step 5)
+
+Entirely inside `zax/zaxtiles.cpp`: no `src/` file is touched, because FCEUX already keeps the
+chip's whole effect on the PPU's fetches in the `MMC5Hack*` globals of `src/ppu.cpp` and offers
+`FCEUPPU_GetCHR` as its own answer to "where does a background pattern come from under the hack
+modes". Three things follow from that.
+
+**Sprites come from the sprite bank set.** The MMC5 has one CHR bank set for the background and
+one for the sprites, and `FetchSpriteData` reads through `MMC5SPRVPage` when `MMC5Hack` is on
+(`src/ppu.cpp:1529-1532` and `:1582`). The capture read every pattern through `VPage`, so on an
+MMC5 its sprite planes were the *background* banks'. **This was the one measured capture-class
+difference left on mapper 5**, and fixing it made `mmc5test` (v2) record-identical to `zax-nes` at
+every compared frame.
+
+**Backgrounds go through `FCEUPPU_GetCHR`,** which covers `ExRAM` mode 1's per-tile 4 KiB bank,
+the MMC5's background bank set, and plain `VPage` when no MMC5 is live — one call for every
+board, and no behaviour of ours to keep in step with `pputile.inc`.
+
+**The extended attributes and the vertical split** are `pputile.inc`'s own formulas, copied where
+they cannot be called: mode 1's two palette bits out of the `ExRAM` byte at the tile's own
+nametable offset, and the split's tile, attribute and `$5202` pattern page. Two places where
+FCEUX and `zax-nes` genuinely disagree are **deliberately resolved in FCEUX's favour**, so that
+the records keep describing the picture FCEUX draws (REQ-CORE-033) rather than a third picture
+neither engine shows:
+
+| | FCEUX | `zax-nes` |
+|---|---|---|
+| in CHR mode 1 with the split armed, the split covers | the **whole line** — `RefreshLine` computes `tochange` and then never reads it, `PPUT_MMC5SP` being defined outside the loop (`src/ppu.cpp:1214-1225`) | the `$5200` region only |
+| `$5201`, the split's vertical scroll | whole tiles: `MMC5HackSPScroll = ($5201 >> 3) & 0x1F` (`src/boards/mmc5.cpp:569`) | pixels, the hardware's own unit |
+
+Both make a game that uses either feature an **emulation** difference between the two engines
+rather than a capture one, and `docs/progress/FCEUX-6.md` step 5 in the Zaxnes repository records
+the choice with its measured cost. The MMC5's per-tile state needs no save and restore here,
+unlike the MMC2/MMC4 latch: FCEUX keeps the split's row and column in the capture's own locals
+rather than in board state, so there is nothing for the capture to leave behind — and
+`the_tile_capture_does_not_change_what_fceux_draws` checks that on `mmc5test.nes` and
+`mmc5exram.nes` by hashing 180 frames with the capture on and off.
+
+**No ROM available in this session exercises either feature.** All four mapper-5 images in the two
+ROM sets — `mmc5test` (both versions), `exram/mmc5exram.nes` and `other/firefly.nes` — stay in
+`$5104` CHR mode 0, 2 or 3 with `$5200` at zero for 1 200 frames, so mode 1 and the split are
+implemented to the requirement and measured to break nothing, but unproven in use. That is stated
+here rather than dressed up.
+
 ## What is in this directory
 
 | File | What it is |

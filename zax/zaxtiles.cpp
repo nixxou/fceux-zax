@@ -66,6 +66,18 @@ extern uint8 PALRAM[0x20];
 extern uint8 UPALRAM[0x03];
 extern uint8 SPRAM[0x100];
 extern uint8 XOffset;
+// The MMC5's "hack" globals of `src/ppu.cpp`, which is where FCEUX keeps the chip's effect on
+// the PPU's fetches: whether an MMC5 is live, its `ExRAM` pointer and mode, the vertical split's
+// three registers, and the whole-CHR pointer and mask the split's page is taken from.
+extern int MMC5Hack;
+extern uint32 MMC5HackVROMMask;
+extern uint8 *MMC5HackExNTARAMPtr;
+extern uint8 *MMC5HackVROMPTR;
+extern uint8 MMC5HackCHRMode;
+extern uint8 MMC5HackSPMode;
+extern uint8 MMC5HackSPScroll;
+extern uint8 MMC5HackSPPage;
+extern int geniestage;
 
 // The two row-address fields `src/ppu.cpp` maintains beside `RefreshAddr`, which are Zaxnes's
 // `v_row_start` and `v_row_next` (AMD-021 R2-005; see the header comment and `zax/README.md`).
@@ -123,31 +135,64 @@ void add(uint64_t plane0, uint64_t plane1, int x, int y, int32_t index,
 	record.palette = palette;
 }
 
-// The sixteen CHR bytes at `address`, packed as REQ-CORE-034 requires: the byte of row r goes to
-// bits 8r..8r+7 of its plane, and the flips are **not** applied.
+// Where one byte of a pattern comes from, which is the whole of the MMC5's effect on the capture
+// (lot FCEUX-6 step 5). The cases are `src/pputile.inc`'s and `FetchSpriteData`'s own:
 //
-// Read through VPage, which is the same 1 KiB-granular view the PPU itself fetches through, so
-// whatever bank is mapped at this moment is what the record carries. There is no side-effect-free
-// path to ask instead -- FCEUX has no equivalent of Zaxnes's `chr_peek_view` -- but VPage is a
-// plain pointer table, so reading it switches nothing either.
-void read_planes(uint32 address, uint64_t *plane0, uint64_t *plane1)
+//   * a **sprite** pattern, on an MMC5, comes from the sprite bank set (`MMC5SPRVPage`), not from
+//     `VPage` — the chip has one set for the background and one for the sprites, and the 8 x 16
+//     sprite mode is where the two differ (`ppu.cpp:1529-1532` and `:1582`). Reading sprites
+//     through `VPage` was the one measured capture-class difference left on mapper 5.
+//   * a **background** pattern goes through `FCEUPPU_GetCHR`, which is FCEUX's own answer to
+//     "where does CHR come from under the hack modes" (`ppu.cpp:419-429`): `ExRAM` mode 1's
+//     per-tile 4 KiB bank when `MMC5HackCHRMode` is 1, the MMC5's background bank set otherwise,
+//     and plain `VPage` when no MMC5 is live — so this one call covers every board.
+//
+// Neither has a side effect: both are pointer arithmetic over tables the board keeps, which is
+// the property `VPage` already had and which REQ-CORE-033 needs.
+const uint8_t *chr_byte(uint32 address, uint32 nametable_address, bool sprite)
 {
-	uint8_t low[8];
-	uint8_t high[8];
-	for (int row = 0; row < 8; row++)
+	const uint32 at = address & 0x3FFF;
+	if (sprite)
 	{
-		const uint32 at = (address + row) & 0x3FFF;
-		low[row] = *(VPage[at >> 10] + at);
-		const uint32 at8 = (address + row + 8) & 0x3FFF;
-		high[row] = *(VPage[at8 >> 10] + at8);
+		if (MMC5Hack && geniestage != 1)
+		{
+			return MMC5SPRVPage[at >> 10] + at;
+		}
+		return VPage[at >> 10] + at;
 	}
 
+	return FCEUPPU_GetCHR(at, nametable_address);
+}
+
+// The sixteen CHR bytes of the pattern at `address`, packed as REQ-CORE-034 requires: the byte of
+// row r goes to bits 8r..8r+7 of its plane, and the flips are **not** applied.
+void read_planes(uint32 address, uint32 nametable_address, bool sprite,
+	uint64_t *plane0, uint64_t *plane1)
+{
 	uint64_t packed0 = 0;
 	uint64_t packed1 = 0;
 	for (int row = 0; row < 8; row++)
 	{
-		packed0 |= static_cast<uint64_t>(low[row]) << (8 * row);
-		packed1 |= static_cast<uint64_t>(high[row]) << (8 * row);
+		packed0 |= static_cast<uint64_t>(*chr_byte(address + row, nametable_address, sprite))
+			<< (8 * row);
+		packed1 |= static_cast<uint64_t>(*chr_byte(address + row + 8, nametable_address, sprite))
+			<< (8 * row);
+	}
+
+	*plane0 = packed0;
+	*plane1 = packed1;
+}
+
+// The sixteen bytes of one tile read straight out of `source`, for the MMC5's vertical split,
+// whose pattern page `$5202` chooses rather than the CHR windows (`pputile.inc:77-79`).
+void read_planes_from(const uint8_t *source, uint64_t *plane0, uint64_t *plane1)
+{
+	uint64_t packed0 = 0;
+	uint64_t packed1 = 0;
+	for (int row = 0; row < 8; row++)
+	{
+		packed0 |= static_cast<uint64_t>(source[row]) << (8 * row);
+		packed1 |= static_cast<uint64_t>(source[row + 8]) << (8 * row);
 	}
 
 	*plane0 = packed0;
@@ -160,7 +205,7 @@ void emit_sprite(int32_t index, int y, uint32 pattern, int x, uint8_t attribute)
 {
 	uint64_t plane0 = 0;
 	uint64_t plane1 = 0;
-	read_planes(pattern, &plane0, &plane1);
+	read_planes(pattern, 0, true, &plane0, &plane1);
 	zax_mmc2_advance_latch(static_cast<int>(pattern & 0x1000), static_cast<int>((pattern >> 4) & 0xFF));
 
 	uint8_t flags = 0;
@@ -311,12 +356,85 @@ static void zax_tiles_capture_background(int line)
 	// loop below already goes left to right, so only the save and the restore are needed here.
 	const int saved_latches = zax_mmc2_latches();
 
+	// The MMC5's vertical split (lot FCEUX-6 step 5), as `RefreshLine` arms it
+	// (`ppu.cpp:1200-1213`) and `pputile.inc`'s PPUT_MMC5SP variant draws it: `$5200` bit 7 turns
+	// it on, bit 6 picks the side and bits 4-0 the screen tile column it starts or ends at. A
+	// split column takes its tile number, its attribute **and** its pattern page from `ExRAM`
+	// and `$5202`, so none of the three ordinary reads below applies to it.
+	//
+	// `X1` of `RefreshLine` is the screen tile column: the tile fetched at iteration `X1` is the
+	// one the pixels of iteration `X1 + 2` are drawn from, and those pixels start at screen x
+	// `8 * X1 - XOffset` — which is this loop's own `x`. So `k` is `X1` with no correction, and
+	// the split test and `xs` below are FCEUX's own, unshifted.
+	const bool mmc5_hack_live =
+		MMC5Hack && geniestage != 1 && MMC5HackExNTARAMPtr != nullptr;
+	// `RefreshLine` reaches a split branch in CHR modes 0 and 1 **only**: in modes 2 and 3 its
+	// `MMC5HackCHRMode == 0` and `== 1` tests both fail and the plain loop draws the line, so
+	// `$5200` bit 7 moves no pixel there and must move no record either. `zax-nes` gates on the
+	// same `ex_ram_mode <= 1` (`Mmc5Ext::background_substitutes`).
+	const bool mmc5_split = mmc5_hack_live && (MMC5HackSPMode & 0x80) != 0
+		&& MMC5HackCHRMode <= 1 && MMC5HackVROMPTR != nullptr;
+	const int split_threshold = MMC5HackSPMode & 0x1F;
+	const bool split_from_right = (MMC5HackSPMode & 0x40) != 0;
+	// **In CHR mode 1 the split covers the whole line rather than the region.** `RefreshLine`'s
+	// `MMC5HackCHRMode == 1 && (MMC5HackSPMode & 0x80)` arm computes `tochange` and then never
+	// reads it (`ppu.cpp:1214-1225`): `PPUT_MMC5SP` is defined *outside* the loop, so all 34
+	// iterations take the split path. That is upstream FCEUX's own behaviour, and the records
+	// mirror it so that the 3D view and the picture FCEUX draws agree, which is what
+	// REQ-CORE-033 is for. `zax-nes` applies the region test in both modes, so a game that uses
+	// mode 1 with the split armed is an **emulation** difference between the two engines and not
+	// a capture one -- `docs/progress/FCEUX-6.md` step 5 records the choice and its cost.
+	const bool mmc5_split_whole_line = mmc5_split && MMC5HackCHRMode == 1;
+	// `ys` of `pputile.inc:12-14`, taken on the scanline the band's **top** pixel row is drawn
+	// on, which is `y`: the eight rows of a captured band span scanlines y..y+7 while FCEUX's
+	// split row changes at every multiple of 8, so a band generally covers two of them and one
+	// tile has to stand for the whole band. `zax-nes` makes the same choice -- its
+	// `position_captured_background_tile` is handed `y`, not `line` -- so the two agree on which
+	// row that is. The floor at 0 is for the band of `y = -1`, whose only rows on screen are
+	// drawn on scanline 0.
+	//
+	// `MMC5HackSPScroll` is `($5201 >> 3) & 0x1F` (`boards/mmc5.cpp:569`), so FCEUX's split
+	// scroll is in whole tiles and drops the fine part `zax-nes` keeps: another emulation
+	// difference, recorded in the progress note.
+	const int split_line = y > 0 ? y : 0;
+	uint32 split_row = ((static_cast<uint32>(split_line) >> 3) + MMC5HackSPScroll) & 0x1F;
+	if (split_row >= 0x1E)
+	{
+		split_row -= 0x1E;
+	}
+	// The 4 KiB page `$5202` selects, inside the whole CHR the board hands the PPU.
+	const uint8_t *split_page = MMC5HackVROMPTR
+		+ ((static_cast<uint32>(MMC5HackSPPage) & 0x3Fu & MMC5HackVROMMask) << 12);
+
+	// `ExRAM` mode 1: "attribute fetches are replaced by data from Expansion RAM", the two bits
+	// being bits 6-7 of the byte at the tile's own nametable offset (`pputile.inc:62-63`). The
+	// pattern's 4 KiB bank comes from the same byte and is `FCEUPPU_GetCHR`'s business.
+	const bool mmc5_ex_attributes = mmc5_hack_live && MMC5HackCHRMode == 1;
+
 	for (int k = 0; k < kColumns; k++)
 	{
 		const int x = (8 * k) - fine_x;
 		if (x >= 256)
 		{
 			// k = 32 with fine X at 0: a row has 32 records, otherwise 33 (REQ-CORE-038).
+			continue;
+		}
+
+		const int32_t index = (row_index * kColumns) + k;
+
+		if (mmc5_split
+			&& (mmc5_split_whole_line
+				|| (split_from_right ? (k >= split_threshold) : (k < split_threshold))))
+		{
+			const uint32 xs = static_cast<uint32>(k) & 0x1F;
+			const uint8_t split_tile = MMC5HackExNTARAMPtr[xs | (split_row << 5)];
+			uint8_t cc = MMC5HackExNTARAMPtr[0x3C0u + (xs >> 2) + ((split_row & 0x1Cu) << 1)];
+			cc = (cc >> ((xs & 2u) + ((split_row & 0x2u) << 1))) & 3u;
+
+			uint64_t plane0 = 0;
+			uint64_t plane1 = 0;
+			read_planes_from(split_page + (static_cast<uint32>(split_tile) << 4), &plane0, &plane1);
+			add(plane0, plane1, x, y, index, ZAX_TILE_BACKGROUND, cc);
 			continue;
 		}
 
@@ -333,19 +451,28 @@ static void zax_tiles_capture_background(int line)
 		const uint32 nametable_address = 0x2000u | (table << 10) | (coarse_y << 5) | column;
 		const uint8_t tile = vnapage[(nametable_address >> 10) & 3][nametable_address & 0x3FF];
 
-		const uint32 attribute_address =
-			0x23C0u | (table << 10) | ((coarse_y & 0x1C) << 1) | (column >> 2);
-		const uint8_t attribute =
-			vnapage[(attribute_address >> 10) & 3][attribute_address & 0x3FF];
-		const uint32 shift = ((coarse_y & 0x02) << 1) | (column & 0x02);
-		const uint8_t palette = (attribute >> shift) & 0x03;
+		uint8_t palette;
+		if (mmc5_ex_attributes)
+		{
+			palette = (MMC5HackExNTARAMPtr[nametable_address & 0x3FF] & 0xC0) >> 6;
+		}
+		else
+		{
+			const uint32 attribute_address =
+				0x23C0u | (table << 10) | ((coarse_y & 0x1C) << 1) | (column >> 2);
+			const uint8_t attribute =
+				vnapage[(attribute_address >> 10) & 3][attribute_address & 0x3FF];
+			const uint32 shift = ((coarse_y & 0x02) << 1) | (column & 0x02);
+			palette = (attribute >> shift) & 0x03;
+		}
 
 		uint64_t plane0 = 0;
 		uint64_t plane1 = 0;
-		read_planes(pattern_table + (static_cast<uint32>(tile) * 16), &plane0, &plane1);
+		read_planes(pattern_table + (static_cast<uint32>(tile) * 16), nametable_address, false,
+			&plane0, &plane1);
 		zax_mmc2_advance_latch(static_cast<int>(pattern_table), static_cast<int>(tile));
 
-		add(plane0, plane1, x, y, (row_index * kColumns) + k, ZAX_TILE_BACKGROUND, palette);
+		add(plane0, plane1, x, y, index, ZAX_TILE_BACKGROUND, palette);
 	}
 
 	zax_mmc2_set_latches(saved_latches);
