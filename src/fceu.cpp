@@ -418,6 +418,12 @@ int iNESLoad(const char *name, FCEUFILE *fp, int OverwriteVidMode);
 int FDSLoad(const char *name, FCEUFILE *fp);
 int NSFLoad(const char *name, FCEUFILE *fp);
 
+#ifdef ZAX_FCEUX_CORE
+// ZAX: set by zax/zaxfceux.cpp just before it calls FCEUI_LoadGame, and consumed below. See
+// there, and zax/README.md.
+FCEUFILE *zax_rom_override = nullptr;
+#endif
+
 //name should be UTF-8, hopefully, or else there may be trouble
 FCEUGI *FCEUI_LoadGameVirtual(const char *name, int OverwriteVidMode, bool silent)
 {
@@ -434,6 +440,19 @@ FCEUGI *FCEUI_LoadGameVirtual(const char *name, int OverwriteVidMode, bool silen
 	// currently there's only one situation:
 	// the user clicked cancel form the open from archive dialog
 	int userCancel = 0;
+#ifdef ZAX_FCEUX_CORE
+	// ZAX: Zaxnes hands the core ROM *bytes*, never a path -- it has already read, decompressed
+	// and possibly patched the image itself. When zax/zaxfceux.cpp has put an FCEUFILE over a
+	// memory stream here, that file is used and no path is opened; everything after this point
+	// is FCEUX's own load path untouched, including the FCEU_fclose at the end of this function,
+	// which takes ownership of it. Consumed once, so a later load cannot pick up a stale image.
+	if (zax_rom_override)
+	{
+		fp = zax_rom_override;
+		zax_rom_override = nullptr;
+	}
+	else
+#endif
 	fp = FCEU_fopen(name, LoadedRomFNamePatchToUse[0] ? LoadedRomFNamePatchToUse : nullptr, "rb", 0, -1, romextensions, &userCancel);
 
 	if (!fp)

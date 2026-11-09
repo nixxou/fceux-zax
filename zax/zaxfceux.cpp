@@ -1,15 +1,83 @@
 // Part of the Zaxnes fork of FCEUX (branch `zax`). See zax/README.md.
 // Copyright (C) 2026 the Zaxnes authors. Licensed GPL-2.0-or-later, as FCEUX is.
 //
-// The implementation of the C API of `zaxfceux.h`. Step 2 of lot FCEUX-1 has only the version
-// string here; step 3 adds the instance, ROM loading, the frame, audio, savestates and memory.
+// The implementation of the C API of `zaxfceux.h`. Everything here is a thin layer over FCEUX's
+// own `FCEUI_*` entry points: this file decides nothing about emulation, it only translates
+// between the C ABI and FCEUX's C++ globals, and holds the little state the API itself needs
+// (whether an instance is live, the input word the core reads through a pointer, the frame
+// counter, and the last frame's sound buffer).
+//
+// No exception may cross the ABI, so every entry point that touches C++ is wrapped: the
+// `ZAX_GUARD` macro catches everything and reports it as an error code.
 
 #include <cstdio>
+#include <cstring>
+#include <new>
+#include <string>
+#include <vector>
 
 #include "types.h"
 #include "version.h"
+#include "fceu.h"
+#include "git.h"
+#include "driver.h"
+#include "file.h"
+#include "emufile.h"
+#include "state.h"
+#include "video.h"
+#include "sound.h"
+#include "ppu.h"
+#include "debug.h"
+#include "movie.h"
 
 #include "zaxfceux.h"
+
+// Set in src/fceu.cpp by the one ZAX patch of the load path: an FCEUFILE put here is used by the
+// next FCEUI_LoadGame instead of opening a path, and is consumed by it.
+extern FCEUFILE *zax_rom_override;
+
+// RAM initialisation, which FCEUX records in a `.fm2` header (fceu.cpp:919-920).
+extern int RAMInitOption;
+extern int RAMInitSeed;
+
+namespace {
+
+bool g_live = false;
+int64_t g_frames = 0;
+
+// The core reads the pads through a pointer it keeps (`FCEUI_SetInput`, input.cpp:629-634) and
+// dereferences once a frame as a uint32: bits 0-7 are pad 1 and bits 8-15 pad 2, which is the
+// layout `UpdateGP` expects for the two ports (input.cpp:246-269). It must outlive every frame,
+// hence file scope.
+uint32 g_pads = 0;
+
+// The last frame's samples, as FCEUI_Emulate handed them over.
+const int32 *g_sound = nullptr;
+int32 g_sound_len = 0;
+
+// What the API publishes as the sample rate. FSettings.SndRate is the core's own copy; this
+// mirrors it so that `zax_get_sample_rate` answers before a game is loaded too.
+int32_t g_rate = 48000;
+
+} // namespace
+
+// Nothing may propagate out of a C entry point. Every one of them that can touch C++ is wrapped
+// in this.
+#define ZAX_GUARD(body)                                  \
+	try                                                  \
+	{                                                    \
+		body                                             \
+	}                                                    \
+	catch (const std::exception &error)                  \
+	{                                                    \
+		FCEUD_PrintError(error.what());                  \
+		return ZAX_ERR_LOAD_FAILED;                      \
+	}                                                    \
+	catch (...)                                          \
+	{                                                    \
+		FCEUD_PrintError("unknown error in the core");   \
+		return ZAX_ERR_LOAD_FAILED;                      \
+	}
 
 const char *zax_version(void)
 {
@@ -27,4 +95,574 @@ const char *zax_version(void)
 	}
 
 	return version;
+}
+
+// --------------------------------------------------------------------------------------------
+// The instance
+// --------------------------------------------------------------------------------------------
+
+int32_t zax_create(void)
+{
+	// One per process, and this is where that is enforced. FCEUX's machine is a set of
+	// file-scope globals (GameInfo, RAM, PPU[], XBuf, the sound buffers, a block of statics in
+	// each board file); a second instance would be the same machine under another name.
+	if (g_live)
+	{
+		return ZAX_ERR_ALREADY_LIVE;
+	}
+
+	ZAX_GUARD(
+		if (!FCEUI_Initialize())
+		{
+			return ZAX_ERR_LOAD_FAILED;
+		}
+
+		g_live = true;
+		g_frames = 0;
+		g_pads = 0;
+		g_sound = nullptr;
+		g_sound_len = 0;
+
+		FCEUI_Sound(g_rate);
+		// The 8-sprite limit stays on: it is what the hardware does, and the comparison with
+		// Zaxnes's core is only meaningful between two machines with the same rule.
+		FCEUI_DisableSpriteLimitation(0);
+		FCEUI_SetRenderPlanes(true, true);
+		return ZAX_OK;
+	)
+}
+
+void zax_destroy(void)
+{
+	if (!g_live)
+	{
+		return;
+	}
+
+	try
+	{
+		FCEUI_CloseGame();
+		FCEUI_Kill();
+	}
+	catch (...)
+	{
+		// Nothing useful to do while tearing down, and nothing may escape.
+	}
+
+	g_live = false;
+	g_frames = 0;
+	g_sound = nullptr;
+	g_sound_len = 0;
+}
+
+int32_t zax_is_live(void)
+{
+	return g_live ? 1 : 0;
+}
+
+// --------------------------------------------------------------------------------------------
+// The game
+// --------------------------------------------------------------------------------------------
+
+int32_t zax_load_rom(const uint8_t *image, size_t image_len, const char *name)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (image == nullptr || image_len == 0 || name == nullptr)
+	{
+		return ZAX_ERR_BAD_ARGUMENT;
+	}
+
+	ZAX_GUARD(
+		// A FCEUFILE over a copy of the caller's bytes. FCEUX's load path reads the stream, and
+		// its FCEU_fclose at the end of FCEUI_LoadGameVirtual deletes the file and with it the
+		// stream, so ownership passes to the core the moment the override is set.
+		FCEUFILE *file = new FCEUFILE();
+		file->filename = name;
+		file->logicalPath = name;
+		file->fullFilename = name;
+		file->archiveCount = -1;
+		file->archiveIndex = 0;
+		file->mode = FCEUFILE::READ;
+		file->SetStream(new EMUFILE_MEMORY(const_cast<uint8_t *>(image), image_len));
+
+		zax_rom_override = file;
+		// OverwriteVidMode = 1 so the ROM's own region is applied, as FCEUX does when a user
+		// opens a game; silent = false so a refusal reaches the log sink.
+		FCEUGI *game = FCEUI_LoadGame(name, 1, false);
+		if (zax_rom_override != nullptr)
+		{
+			// The load never reached the override (it cannot today, but a future FCEUX might
+			// bail earlier); free it rather than leak it or leave it for the next load.
+			delete zax_rom_override;
+			zax_rom_override = nullptr;
+		}
+
+		// The load prints a dozen lines about the cartridge, the last of them without a trailing
+		// newline; hand them all over before returning so the caller sees the whole thing,
+		// whether the load worked or not.
+		zax_flush_log();
+
+		if (game == nullptr)
+		{
+			return ZAX_ERR_LOAD_FAILED;
+		}
+
+		// The ports. FCEUX expects its *driver* to plug devices in, and the core only ever asks
+		// for that through FCEUD_SetInput, which it calls when a movie starts and at no other
+		// time (movie.cpp:1116) -- so a library has to do it here, after every load, or both
+		// ports stay unset and no button ever reaches the game. Two standard pads, both reading
+		// the same word, which is the layout input.cpp:246-269 decodes.
+		g_pads = 0;
+		FCEUI_SetInput(0, SI_GAMEPAD, &g_pads, 0);
+		FCEUI_SetInput(1, SI_GAMEPAD, &g_pads, 0);
+		FCEUI_SetInputFourscore(false);
+
+		g_frames = 0;
+		g_sound = nullptr;
+		g_sound_len = 0;
+		return ZAX_OK;
+	)
+}
+
+void zax_close_rom(void)
+{
+	if (!g_live)
+	{
+		return;
+	}
+
+	try
+	{
+		FCEUI_CloseGame();
+	}
+	catch (...)
+	{
+	}
+
+	g_frames = 0;
+	g_sound = nullptr;
+	g_sound_len = 0;
+}
+
+int32_t zax_has_rom(void)
+{
+	return (g_live && GameInfo != nullptr) ? 1 : 0;
+}
+
+int32_t zax_power(void)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (GameInfo == nullptr)
+	{
+		return ZAX_ERR_NO_ROM;
+	}
+
+	ZAX_GUARD(
+		FCEUI_PowerNES();
+		g_frames = 0;
+		g_sound = nullptr;
+		g_sound_len = 0;
+		return ZAX_OK;
+	)
+}
+
+int32_t zax_reset(void)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (GameInfo == nullptr)
+	{
+		return ZAX_ERR_NO_ROM;
+	}
+
+	ZAX_GUARD(
+		FCEUI_ResetNES();
+		return ZAX_OK;
+	)
+}
+
+int32_t zax_get_region(void)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+
+	return FCEUI_GetRegion();
+}
+
+int32_t zax_set_region(int32_t region)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (region < ZAX_REGION_NTSC || region > ZAX_REGION_DENDY)
+	{
+		return ZAX_ERR_BAD_ARGUMENT;
+	}
+
+	ZAX_GUARD(
+		// notify = 0: no "PAL mode set" message, which a library has nowhere to put.
+		FCEUI_SetRegion(region, 0);
+		return ZAX_OK;
+	)
+}
+
+int32_t zax_set_ram_init(int32_t option, int32_t seed)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (option < ZAX_RAM_INIT_DEFAULT || option > ZAX_RAM_INIT_RANDOM)
+	{
+		return ZAX_ERR_BAD_ARGUMENT;
+	}
+
+	RAMInitOption = option;
+	RAMInitSeed = seed;
+	return ZAX_OK;
+}
+
+// --------------------------------------------------------------------------------------------
+// A frame
+// --------------------------------------------------------------------------------------------
+
+int32_t zax_set_input(uint8_t pad1, uint8_t pad2)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+
+	g_pads = static_cast<uint32>(pad1) | (static_cast<uint32>(pad2) << 8);
+	return ZAX_OK;
+}
+
+int32_t zax_run_frame(void)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (GameInfo == nullptr)
+	{
+		return ZAX_ERR_NO_ROM;
+	}
+
+	ZAX_GUARD(
+		uint8 *pixels = nullptr;
+		int32 *sound = nullptr;
+		int32 sound_len = 0;
+
+		FCEUI_Emulate(&pixels, &sound, &sound_len, 0);
+
+		g_sound = sound;
+		g_sound_len = (sound == nullptr) ? 0 : sound_len;
+		g_frames++;
+		return ZAX_OK;
+	)
+}
+
+int64_t zax_frame_count(void)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+
+	return g_frames;
+}
+
+int32_t zax_get_frame_indices(uint8_t *out, size_t out_len)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (out == nullptr)
+	{
+		return ZAX_ERR_BAD_ARGUMENT;
+	}
+
+	const size_t needed = static_cast<size_t>(ZAX_SCREEN_WIDTH) * ZAX_SCREEN_HEIGHT;
+	if (out_len < needed)
+	{
+		return ZAX_ERR_BUFFER_TOO_SMALL;
+	}
+	if (XBuf == nullptr)
+	{
+		return ZAX_ERR_NO_ROM;
+	}
+
+	// XBuf is 256 wide by *256* tall with 240 rows used, so the rows have to be copied one by
+	// one. Each byte is masked to the plain NES index: FCEUX reserves 0-63 for its own overlay
+	// colours and offsets the palette by whole blocks of 64 for the emphasis variants
+	// (video.cpp:60-64), and the emphasis itself is in XDBuf.
+	for (int row = 0; row < ZAX_SCREEN_HEIGHT; row++)
+	{
+		const uint8 *src = XBuf + (static_cast<size_t>(row) << 8);
+		uint8_t *dst = out + (static_cast<size_t>(row) * ZAX_SCREEN_WIDTH);
+		for (int x = 0; x < ZAX_SCREEN_WIDTH; x++)
+		{
+			dst[x] = static_cast<uint8_t>(src[x] & 0x3F);
+		}
+	}
+
+	return ZAX_OK;
+}
+
+int32_t zax_get_frame_emphasis(uint8_t *out, size_t out_len)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (out == nullptr)
+	{
+		return ZAX_ERR_BAD_ARGUMENT;
+	}
+
+	const size_t needed = static_cast<size_t>(ZAX_SCREEN_WIDTH) * ZAX_SCREEN_HEIGHT;
+	if (out_len < needed)
+	{
+		return ZAX_ERR_BUFFER_TOO_SMALL;
+	}
+	if (XDBuf == nullptr)
+	{
+		return ZAX_ERR_NO_ROM;
+	}
+
+	// XDBuf carries `PPU[1] >> 5` per pixel -- the three $2001 emphasis bits in force when that
+	// pixel was drawn (ppu.cpp:1367 for the old PPU, :2228 for the new one). Same geometry as
+	// XBuf, so the same row-by-row copy.
+	for (int row = 0; row < ZAX_SCREEN_HEIGHT; row++)
+	{
+		memcpy(out + (static_cast<size_t>(row) * ZAX_SCREEN_WIDTH),
+			XDBuf + (static_cast<size_t>(row) << 8),
+			ZAX_SCREEN_WIDTH);
+	}
+
+	return ZAX_OK;
+}
+
+int32_t zax_set_sample_rate(int32_t rate)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	// FCEUI_Sound's own contract (driver.h:152-154): 44100, 48000, 96000, or 0 for silence.
+	if (rate != 0 && rate != 44100 && rate != 48000 && rate != 96000)
+	{
+		return ZAX_ERR_BAD_ARGUMENT;
+	}
+
+	ZAX_GUARD(
+		FCEUI_Sound(rate);
+		g_rate = rate;
+		return ZAX_OK;
+	)
+}
+
+int32_t zax_get_sample_rate(void)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+
+	return g_rate;
+}
+
+int32_t zax_get_audio(int16_t *out, size_t out_len)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (out == nullptr)
+	{
+		return ZAX_ERR_BAD_ARGUMENT;
+	}
+	if (g_sound == nullptr || g_sound_len <= 0)
+	{
+		return 0;
+	}
+
+	size_t count = static_cast<size_t>(g_sound_len);
+	if (count > out_len)
+	{
+		count = out_len;
+	}
+
+	// FCEUX's WaveFinal is int32 but already scaled to the 16-bit range -- its own audio drivers
+	// assign the values straight into an int16 (drivers/Qt/sdl-sound.cpp:137,160). The clamp is
+	// belt and braces so a value out of range becomes the loudest sample rather than wrapping
+	// round to the opposite sign.
+	for (size_t i = 0; i < count; i++)
+	{
+		int32 sample = g_sound[i];
+		if (sample > 32767)
+		{
+			sample = 32767;
+		}
+		else if (sample < -32768)
+		{
+			sample = -32768;
+		}
+		out[i] = static_cast<int16_t>(sample);
+	}
+
+	return static_cast<int32_t>(count);
+}
+
+// --------------------------------------------------------------------------------------------
+// Savestates
+// --------------------------------------------------------------------------------------------
+
+int32_t zax_state_size_hint(void)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (GameInfo == nullptr)
+	{
+		return ZAX_ERR_NO_ROM;
+	}
+
+	// FCEUX announces no bound of its own, so this is a measurement: write one state and report
+	// what it took, with room to spare. A state's size does not depend on what the game is
+	// doing, only on the board, so one sample is representative for the whole session -- but a
+	// caller that gets ZAX_ERR_BUFFER_TOO_SMALL must still believe the length it is handed back
+	// rather than this hint.
+	ZAX_GUARD(
+		EMUFILE_MEMORY measure;
+		if (!FCEUSS_SaveMS(&measure, 0))
+		{
+			return ZAX_ERR_STATE_FAILED;
+		}
+
+		const size_t size = measure.size();
+		return static_cast<int32_t>(size + (size / 8) + 4096);
+	)
+}
+
+int32_t zax_save_state(uint8_t *out, size_t out_len, size_t *written)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (GameInfo == nullptr)
+	{
+		return ZAX_ERR_NO_ROM;
+	}
+	if (written == nullptr)
+	{
+		return ZAX_ERR_BAD_ARGUMENT;
+	}
+
+	ZAX_GUARD(
+		// Compression level 0 (Z_NO_COMPRESSION) makes state.cpp take its uncompressed path
+		// (state.cpp:449-468): a rollback snapshot is written and thrown away dozens of times a
+		// second, so deflating it would cost far more than the memory it saves, and Zaxnes
+		// compresses nothing in its own states either.
+		EMUFILE_MEMORY buffer;
+		if (!FCEUSS_SaveMS(&buffer, 0))
+		{
+			return ZAX_ERR_STATE_FAILED;
+		}
+
+		const size_t size = buffer.size();
+		*written = size;
+		if (out == nullptr || out_len < size)
+		{
+			return ZAX_ERR_BUFFER_TOO_SMALL;
+		}
+
+		memcpy(out, buffer.buf(), size);
+		return ZAX_OK;
+	)
+}
+
+int32_t zax_load_state(const uint8_t *data, size_t data_len)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (GameInfo == nullptr)
+	{
+		return ZAX_ERR_NO_ROM;
+	}
+	if (data == nullptr || data_len == 0)
+	{
+		return ZAX_ERR_BAD_ARGUMENT;
+	}
+
+	ZAX_GUARD(
+		EMUFILE_MEMORY buffer(const_cast<uint8_t *>(data), data_len);
+		// NOBACKUP: FCEUX's "backup" mode keeps the pre-load state around for its own undo
+		// feature, which a library has no use for and which would double the cost of a rollback.
+		if (!FCEUSS_LoadFP(&buffer, SSLOADPARAM_NOBACKUP))
+		{
+			return ZAX_ERR_STATE_FAILED;
+		}
+
+		return ZAX_OK;
+	)
+}
+
+// --------------------------------------------------------------------------------------------
+// Memory
+// --------------------------------------------------------------------------------------------
+
+int32_t zax_read_memory(uint16_t address)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (GameInfo == nullptr)
+	{
+		return ZAX_ERR_NO_ROM;
+	}
+
+	ZAX_GUARD(
+		// GetMem is FCEUX's own side-effect-free read (debug.cpp:337-371): it answers the PPU
+		// and APU registers from their shadow copies instead of clocking them, and raises
+		// `fceuindbg` around the cartridge read so no board reacts to it. That is what a watch
+		// expression needs -- `ARead[A](A)` on its own would switch banks.
+		return static_cast<int32_t>(GetMem(address));
+	)
+}
+
+int32_t zax_write_memory(uint16_t address, uint8_t value)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (GameInfo == nullptr)
+	{
+		return ZAX_ERR_NO_ROM;
+	}
+
+	ZAX_GUARD(
+		// The CPU's own write path (fceu.h:83), side effects included: a write to a mapper
+		// register switches banks, which is what a cheat or a Lua poke is asking for.
+		BWrite[address](address, value);
+		return ZAX_OK;
+	)
 }

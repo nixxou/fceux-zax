@@ -113,27 +113,39 @@ namespace {
 zax_log_fn zax_log_sink = nullptr;
 void *zax_log_sink_user = nullptr;
 
-void zax_emit(const char *text)
-{
-	if (zax_log_sink && text)
-	{
-		zax_log_sink(zax_log_sink_user, text);
-	}
-}
+// FCEU_printf (fceu.cpp:1116) formats and forwards straight to FCEUD_Message, and the core calls
+// it with *fragments*: the ROM's MD5 arrives as sixteen separate two-character calls, and a
+// newline of its own. Handing each fragment to the caller as a "line" is useless, so they are
+// accumulated here and a line is emitted when a '\n' arrives or the buffer fills. Whatever is
+// left unterminated is flushed by zax_flush_log, which the API calls once a load has finished.
+std::string zax_log_line;
 
-void zax_emit_v(const char *format, va_list args)
+void zax_push(const char *text)
 {
-	if (!zax_log_sink || !format)
+	if (!zax_log_sink || !text)
 	{
 		return;
 	}
 
-	char line[2048];
-	const int written = vsnprintf(line, sizeof(line), format, args);
-	if (written > 0)
+	for (const char *c = text; *c != '\0'; c++)
 	{
-		line[sizeof(line) - 1] = '\0';
-		zax_log_sink(zax_log_sink_user, line);
+		if (*c == '\n')
+		{
+			if (!zax_log_line.empty())
+			{
+				zax_log_sink(zax_log_sink_user, zax_log_line.c_str());
+				zax_log_line.clear();
+			}
+		}
+		else if (*c != '\r')
+		{
+			zax_log_line.push_back(*c);
+			if (zax_log_line.size() >= 2048)
+			{
+				zax_log_sink(zax_log_sink_user, zax_log_line.c_str());
+				zax_log_line.clear();
+			}
+		}
 	}
 }
 
@@ -141,8 +153,18 @@ void zax_emit_v(const char *format, va_list args)
 
 void zax_set_log_sink(zax_log_fn sink, void *user)
 {
+	zax_flush_log();
 	zax_log_sink = sink;
 	zax_log_sink_user = user;
+}
+
+void zax_flush_log(void)
+{
+	if (zax_log_sink && !zax_log_line.empty())
+	{
+		zax_log_sink(zax_log_sink_user, zax_log_line.c_str());
+	}
+	zax_log_line.clear();
 }
 
 // FCEU_printf and FCEU_DispMessage are declared in driver.h but *defined by the core*
@@ -151,12 +173,15 @@ void zax_set_log_sink(zax_log_fn sink, void *user)
 
 void FCEUD_PrintError(const char *s)
 {
-	zax_emit(s);
+	zax_push(s);
+	// An error is a complete thought, not a fragment: do not make the caller wait for a newline
+	// the core may never send.
+	zax_flush_log();
 }
 
 void FCEUD_Message(const char *s)
 {
-	zax_emit(s);
+	zax_push(s);
 }
 
 const char *FCEUD_GetCompilerString()

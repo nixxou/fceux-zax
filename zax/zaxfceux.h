@@ -3,9 +3,14 @@
 //
 // The C ABI Zaxnes calls into FCEUX through, and the only surface it may use: no C++ type and no
 // exception crosses it, every buffer comes with its length, and the header stands on its own
-// (it includes nothing of FCEUX's).
+// (it includes nothing of FCEUX's, so the Rust side never sees an FCEUX header).
 //
-// Step 2 of lot FCEUX-1 declares only the version string; step 3 adds the rest.
+// THREADING AND INSTANCES. FCEUX keeps the whole machine in file-scope globals -- GameInfo, RAM,
+// PPU[], XBuf, the sound buffers, and a block of statics in each of the ~270 board files. There
+// is therefore exactly **one** emulator per process, and this API enforces it rather than hoping
+// for it: `zax_create` refuses while an instance is live. Everything here must be called from one
+// thread at a time; the handle may *move* between threads, but two threads must never be inside
+// the library at once.
 
 #ifndef ZAXFCEUX_H
 #define ZAXFCEUX_H
@@ -17,17 +22,191 @@
 extern "C" {
 #endif
 
+// --------------------------------------------------------------------------------------------
+// Return codes. Every call that can fail returns one of these; none of them can throw.
+// --------------------------------------------------------------------------------------------
+
+#define ZAX_OK                  0
+#define ZAX_ERR_ALREADY_LIVE   -1  // zax_create with an instance already alive
+#define ZAX_ERR_NO_INSTANCE    -2  // a call that needs an instance, with none created
+#define ZAX_ERR_NO_ROM         -3  // a call that needs a loaded ROM, with none loaded
+#define ZAX_ERR_BAD_ARGUMENT   -4  // a null pointer, a zero length, an out-of-range value
+#define ZAX_ERR_LOAD_FAILED    -5  // the image is not a ROM FCEUX can load (see the log sink)
+#define ZAX_ERR_BUFFER_TOO_SMALL -6  // the caller's buffer is too small; see the out length
+#define ZAX_ERR_STATE_FAILED   -7  // a savestate could not be written or could not be read
+
+// --------------------------------------------------------------------------------------------
+// Regions. The values are FCEUX's own (driver.h:127: 0 NTSC, 1 PAL, 2 Dendy).
+// --------------------------------------------------------------------------------------------
+
+#define ZAX_REGION_NTSC  0
+#define ZAX_REGION_PAL   1
+#define ZAX_REGION_DENDY 2
+
+// --------------------------------------------------------------------------------------------
+// How power-on fills the 2 KiB of work RAM. FCEUX records this in a `.fm2` movie header
+// (`RAMInitOption`, movie.cpp:432) because a movie only replays if the RAM it started from is
+// reproduced, so playing a movie means setting what its header says. The values are FCEUX's own
+// (fceu.cpp:968).
+// --------------------------------------------------------------------------------------------
+
+#define ZAX_RAM_INIT_DEFAULT   0  // FCEUX's default fill
+#define ZAX_RAM_INIT_FF        1  // all $FF
+#define ZAX_RAM_INIT_00        2  // all $00
+#define ZAX_RAM_INIT_RANDOM    3  // seeded from zax_set_ram_init's `seed`
+
+// --------------------------------------------------------------------------------------------
+// Diagnostics
+// --------------------------------------------------------------------------------------------
+
 // A line of diagnostics from the core, including the reason a ROM was refused. `text` is
 // NUL-terminated and owned by the library; copy it if you keep it.
 typedef void (*zax_log_fn)(void *user, const char *text);
 
 // Installs (or, with a null sink, removes) the receiver of the core's diagnostics. Safe to call
-// before any core exists; not safe to call while a frame is running.
+// before any instance exists; not safe to call while a frame is running.
+//
+// The core writes its diagnostics in fragments rather than lines -- a ROM's MD5 arrives as
+// sixteen separate two-character calls -- so they are accumulated and the sink is handed one
+// whole line at a time, without its newline.
 void zax_set_log_sink(zax_log_fn sink, void *user);
 
-// The library's version: the FCEUX version it forks, the fork's own revision and the build's
-// configuration. NUL-terminated, static storage, never null.
+// Hands the sink whatever is buffered but not yet newline-terminated. `zax_load_rom` and
+// `zax_set_log_sink` call it themselves; a caller only needs it to drain the buffer at a moment
+// of its own choosing.
+void zax_flush_log(void);
+
+// The library's version: the FCEUX version it forks and the build's configuration.
+// NUL-terminated, static storage, never null.
 const char *zax_version(void);
+
+// --------------------------------------------------------------------------------------------
+// The instance
+// --------------------------------------------------------------------------------------------
+
+// Creates the one emulator instance and initialises the core. Returns ZAX_OK, or
+// ZAX_ERR_ALREADY_LIVE if one is already alive -- see the threading note at the top.
+int32_t zax_create(void);
+
+// Destroys the instance: closes any game, frees the core's buffers. Idempotent.
+void zax_destroy(void);
+
+// Whether an instance is alive (1) or not (0).
+int32_t zax_is_live(void);
+
+// --------------------------------------------------------------------------------------------
+// The game
+// --------------------------------------------------------------------------------------------
+
+// Loads a ROM from memory: `image`/`image_len` are the iNES or NES 2.0 bytes, and `name` is the
+// file name FCEUX reports and uses together with the image's MD5 to look the cartridge up in its
+// own database (`ines-correct.h`). Nothing is read from or written to the filesystem.
+//
+// On success the machine is powered on, as FCEUI_LoadGame leaves it. On failure nothing is
+// loaded and the reason has gone to the log sink.
+int32_t zax_load_rom(const uint8_t *image, size_t image_len, const char *name);
+
+// Closes the loaded game, if any. Idempotent.
+void zax_close_rom(void);
+
+// Whether a game is loaded (1) or not (0).
+int32_t zax_has_rom(void);
+
+// Power-cycles (zax_power) or taps the reset line (zax_reset) of the loaded machine.
+int32_t zax_power(void);
+int32_t zax_reset(void);
+
+// The region in force, as a ZAX_REGION_* value, or ZAX_ERR_NO_INSTANCE.
+int32_t zax_get_region(void);
+
+// Sets the region. Call it before loading if you want to override what the ROM asked for:
+// loading applies the ROM's own detected region.
+int32_t zax_set_region(int32_t region);
+
+// How power-on fills the work RAM, and the seed ZAX_RAM_INIT_RANDOM uses. Takes effect at the
+// next power-on, so set it before loading. This is what a `.fm2` header carries; playing a movie
+// back faithfully means passing it the movie's two values.
+int32_t zax_set_ram_init(int32_t option, int32_t seed);
+
+// --------------------------------------------------------------------------------------------
+// A frame
+// --------------------------------------------------------------------------------------------
+
+#define ZAX_SCREEN_WIDTH  256
+#define ZAX_SCREEN_HEIGHT 240
+
+// The buttons of the two pads for the next frame: *A, B, Select, Start, Up, Down, Left, Right*
+// from bit 0 to bit 7 of each byte, which is the order both FCEUX and Zaxnes shift them out in.
+// `pad1` and `pad2` are the two ports. Latched by the next zax_run_frame.
+int32_t zax_set_input(uint8_t pad1, uint8_t pad2);
+
+// Runs exactly one frame. Afterwards the picture, the emphasis bits and the frame's audio are
+// available from the three calls below.
+int32_t zax_run_frame(void);
+
+// How many frames have been run since power-on, or a negative error.
+int64_t zax_frame_count(void);
+
+// Copies the frame's picture into `out`: ZAX_SCREEN_WIDTH * ZAX_SCREEN_HEIGHT bytes, one NES
+// colour index (0 to 63) per pixel, row-major with no padding. `out_len` must be at least
+// 256*240; a smaller buffer gets ZAX_ERR_BUFFER_TOO_SMALL and is left alone.
+//
+// FCEUX's own frame buffer reserves indices 0-63 for overlay colours and shifts the palette by
+// whole blocks of 64 for the emphasis variants (video.cpp:60-64); this call has already masked
+// that off, so what arrives is the plain index. The per-pixel emphasis bits are separate, below.
+int32_t zax_get_frame_indices(uint8_t *out, size_t out_len);
+
+// Copies the frame's per-pixel emphasis bits into `out`, same geometry and same length rule:
+// one byte a pixel, bits 0-2 being the $2001 emphasis bits (red, green, blue) in force when that
+// pixel was drawn, 0 for no emphasis.
+int32_t zax_get_frame_emphasis(uint8_t *out, size_t out_len);
+
+// Sets the audio sample rate in Hz. FCEUX supports 44100, 48000 and 96000; 0 disables sound.
+// Anything else gets ZAX_ERR_BAD_ARGUMENT.
+int32_t zax_set_sample_rate(int32_t rate);
+
+// The sample rate in force, or a negative error.
+int32_t zax_get_sample_rate(void);
+
+// Copies the samples the last frame produced into `out` and returns **how many samples were
+// written**, or a negative error. Mono, one `int16_t` a sample, signed, host byte order; a frame
+// at 48 kHz yields about 800. If `out_len` is smaller than the frame produced, the first
+// `out_len` samples are written and the rest are dropped -- the core's buffer does not carry
+// over, so there is nothing to read twice.
+int32_t zax_get_audio(int16_t *out, size_t out_len);
+
+// --------------------------------------------------------------------------------------------
+// Savestates
+// --------------------------------------------------------------------------------------------
+
+// An upper bound on what zax_save_state writes for the game currently loaded, so a caller can
+// size a buffer once and reuse it. Negative on error.
+int32_t zax_state_size_hint(void);
+
+// Writes a savestate into the caller's buffer. On success returns ZAX_OK and `*out_len` is the
+// number of bytes written. If the buffer is too small, returns ZAX_ERR_BUFFER_TOO_SMALL and
+// `*out_len` is the size that would have been needed; `out` is untouched.
+//
+// The state is written uncompressed: zlib compression would make a rollback snapshot cost more
+// than it saves, and Zaxnes compresses nothing in its own.
+int32_t zax_save_state(uint8_t *out, size_t out_len, size_t *written);
+
+// Loads a savestate from the caller's buffer. The bytes must be those zax_save_state wrote for
+// the *same* ROM; FCEUX checks what it can and refuses the rest with ZAX_ERR_STATE_FAILED, in
+// which case the machine may be left mid-way and should be powered on again.
+int32_t zax_load_state(const uint8_t *data, size_t data_len);
+
+// --------------------------------------------------------------------------------------------
+// Memory, for Lua profiles and achievements
+// --------------------------------------------------------------------------------------------
+
+// Reads one byte of the CPU address space *without side effects*: no bank switch is triggered,
+// no register is clocked, which is what a watch expression needs. Returns the byte (0 to 255) or
+// a negative error.
+int32_t zax_read_memory(uint16_t address);
+
+// Writes one byte of the CPU address space as the CPU would, side effects included.
+int32_t zax_write_memory(uint16_t address, uint8_t value);
 
 #ifdef __cplusplus
 } // extern "C"
