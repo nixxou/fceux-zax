@@ -25,9 +25,9 @@ top of upstream.
 
 ## What was changed, and why
 
-Five files in `src/`. Four of them are adaptations, **134 added lines** in total, every change
-marked with a `// ZAX:` comment; the fifth is a **bug fix in FCEUX itself** and is deliberately
-*not* marked, so that it can be submitted upstream as it stands (see "The CHR-RAM overflow" below):
+Six files in `src/`. Five of them are adaptations, every change marked with a `// ZAX:` comment;
+the sixth is a **bug fix in FCEUX itself** and is deliberately *not* marked, so that it can be
+submitted upstream as it stands (see "The CHR-RAM overflow" below):
 
 | File | Change | Why |
 |---|---|---|
@@ -36,6 +36,7 @@ marked with a `// ZAX:` comment; the fifth is a **bug fix in FCEUX itself** and 
 | `src/fceu.cpp:437` | a consumed-once `FCEUFILE *zax_rom_override`, checked where `FCEUI_LoadGameVirtual` opens its path | Zaxnes hands the core ROM **bytes**, never a path — it has already read, decompressed and possibly patched the image. Everything after that one point, including the `FCEU_fclose` that takes ownership, is FCEUX's own load path untouched |
 | `src/boards/mmc2and4.cpp` | three accessors for the MMC2/MMC4 `$FD`/`$FE` latch: read it, put it back, and move it on as one pattern fetch would | the capture walks a captured line in display order with the latch moving tile by tile and puts the real latch back afterwards (REQ-CORE-039 and REQ-CORE-033). `latch0` and `latch1` are file-static here, which is why the accessors are too. All three answer "not this board" unless `PPU_hook` is this board's own hook, which `ResetGameLoaded` guarantees is exact |
 | `src/ppu.cpp` (7 places) | the tile capture's two call sites in `DoLine` — the sprites at the start of the line, the background row at the end — plus five one-line updates of the `zax_row_start` / `zax_row_next` pair, and the declarations of all of it | the tile-record capture Zaxnes's 3D renderer needs and FCEUX has no notion of. The two calls read PPU state only, touch no emulation state, and return at once when no tile sink is installed — which is the default. See the next section for the pair |
+| `src/movie.cpp:1039-1073` | a consumed-once `FCEUFILE *zax_movie_override`, checked where `FCEUI_LoadMovie` opens its path | the same thing the ROM override above does, for a movie: Zaxnes hands the core `.fm2` **bytes**, never a path, and this build has no filesystem at all. Everything after that one point, including the `delete fp` that takes ownership, is FCEUX's own movie load untouched |
 | `src/ines.cpp:1217-1234` | the iNES loader's CHR-RAM allocation is padded to **8 KiB** | an upstream heap-buffer-overflow reachable from a cartridge image. The section "The CHR-RAM overflow" below is the whole diagnosis |
 
 Nothing else in FCEUX is touched. In particular the CPU, both PPUs, the APU, the ~270 boards,
@@ -138,6 +139,53 @@ Two limits, stated rather than worked around:
   the three answer only for iNES / NES 2.0 images. Every ROM Zaxnes loads is one.
 * a restore demands **exactly** the length the board registered. A save of another length belongs
   to another board, and writing its first bytes would corrupt the game rather than refuse it.
+
+### `.fm2` movie playback (lot FCEUX-48 step 3)
+
+Six calls on the C API — `zax_movie_inspect`, `zax_movie_play`, `zax_movie_stop`,
+`zax_movie_mode`, `zax_movie_length`, `zax_movie_frame` — over **FCEUX's own movie mode**
+(`src/movie.cpp`), with one patch: the `zax_movie_override` row of the table above.
+
+**Why FCEUX's movie mode and not our own frame feeding.** `PowerNES` reseeds the random RAM fill
+from `rand()` on every power-on *unless a movie is active* (`src/fceu.cpp:1031-1039`), so a movie's
+`RAMInitSeed` can only be honoured from inside movie mode. That is not a quirk to work around: it
+is why a movie replays at all. Everything else then follows from `FCEUI_LoadMovie` — the header's
+`palFlag`, `RAMInitOption`/`RAMInitSeed`, the port devices and whether the machine starts from
+power-on or from a savestate the movie carries — and `FCEUMOV_AddInputState` loads each frame's
+record over the logical pad state (`movie.cpp:1245-1258`), so playback overrides whatever
+`zax_set_input` was given without the API having to do anything.
+
+**What is refused rather than played wrong**, judged from the header *before* anything is
+committed (`FCEUI_LoadMovie` re-powers the machine as its third act, so a refusal after it would
+leave the game restarted):
+
+| | why |
+|---|---|
+| `FDS 1` | this build loads iNES images and has no disk-system BIOS |
+| `NewPPU 1` | `newppu` is 0 here, and the tile capture does nothing there in any case |
+| `fourscore 1` | four pads are logged a frame; the API drives two |
+| `microphone 1` | a third input the API has no word for |
+| `port0`/`port1` other than `SI_GAMEPAD`, or `port2` other than `SIFC_NONE` | `FCEUD_SetInput` is a no-op in `zax/zaxstubs.cpp`, the two pads having been installed by `zax_load_rom`, so a movie wanting anything else would be replayed against a standard pad. The refusal is what makes that stub **correct** rather than merely harmless |
+| a stated `romChecksum` that is not `GameInfo->MD5` | it is a movie of another game |
+
+A movie that states no checksum at all is played: claiming nothing is not claiming the wrong
+thing.
+
+**One thing the fork adds beyond FCEUX's own load**, for the same reason lot FCEUX-23 step 8 had
+to: after a successful load, `zax_movie_play` re-asserts the movie's region with
+`FCEUI_SetRegion`. `FCEUI_LoadMovie` applies `palFlag` through `FCEUI_SetVidSystem`, which reaches
+the **emulation** — `PAL`, the scanline counts, the sound — but not `pal_emulation`, the
+driver-owned global `FCEUI_GetRegion` reads, so without this the API would report the *previous*
+game's region while the machine ran at the movie's.
+
+**Two behaviours of FCEUX's movie clock** that are its own and are recorded because a host has to
+know them (both pinned by `fceux_movie_tests.rs` in the Zaxnes repository):
+
+* `FinishPlayback` runs at the **top** of a frame, not the bottom of the last one
+  (`movie.cpp:1245-1250`), so after a movie's last frame the mode is still `MOVIEMODE_PLAY` and
+  becomes `MOVIEMODE_FINISHED` only when another frame is asked for;
+* `currFrameCounter++` (`movie.cpp:1329`) is **unconditional** while a movie is loaded, so the
+  clock goes on counting past the end. "Over" is `frame >= length`.
 
 ### The CHR-RAM overflow (lot FCEUX-48 step 1)
 

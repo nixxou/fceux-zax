@@ -825,3 +825,267 @@ int32_t zax_set_battery_ram(const uint8_t *data, size_t data_len)
 		return static_cast<int32_t>(at);
 	)
 }
+
+// --------------------------------------------------------------------------------------------
+// `.fm2` movie playback (lot FCEUX-48 step 3)
+// --------------------------------------------------------------------------------------------
+
+namespace {
+
+// Reads the header of a `.fm2` into a MovieData of our own, without touching the machine.
+// `LoadFM2` is FCEUX's own parser (movie.h:321) and the one `FCEUI_LoadMovie` uses, so what it
+// accepts here is exactly what it will accept below.
+bool zax_movie_parse(const uint8_t *data, size_t data_len, MovieData &out)
+{
+	EMUFILE_MEMORY stream(const_cast<uint8_t *>(data), static_cast<u32>(data_len));
+	return LoadFM2(out, &stream, static_cast<int>(data_len), false);
+}
+
+// Fills the C view of a parsed header.
+void zax_movie_describe(const MovieData &md, zax_movie_info *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->version = md.version;
+	out->frames = static_cast<int32_t>(md.records.size());
+	out->region = md.palFlag ? ZAX_REGION_PAL : ZAX_REGION_NTSC;
+	out->ram_init_option = md.RAMInitOption;
+	out->ram_init_seed = md.RAMInitSeed;
+	out->new_ppu = md.PPUflag ? 1 : 0;
+	out->fds = md.fds ? 1 : 0;
+	out->fourscore = md.fourscore ? 1 : 0;
+	out->microphone = md.microphone ? 1 : 0;
+	out->port0 = md.ports[0];
+	out->port1 = md.ports[1];
+	out->port2 = md.ports[2];
+	out->from_savestate = md.savestate.size() != 0 ? 1 : 0;
+	out->from_saveram = md.saveram.size() != 0 ? 1 : 0;
+	out->rerecord_count = md.rerecordCount;
+
+	memcpy(out->rom_md5, md.romChecksum.data, 16);
+	bool stated = false;
+	for (int i = 0; i < 16; i++)
+	{
+		stated = stated || md.romChecksum.data[i] != 0;
+	}
+	out->rom_md5_known = stated ? 1 : 0;
+	if (!stated || GameInfo == nullptr)
+	{
+		out->rom_md5_matches = -1;
+	}
+	else
+	{
+		out->rom_md5_matches =
+			memcmp(out->rom_md5, GameInfo->MD5.data, 16) == 0 ? 1 : 0;
+	}
+}
+
+// What this build can play, and nothing else -- the refusal of the header comment. Each of these
+// would otherwise be a movie that desynchronises silently rather than one that is refused:
+//
+//   FDS         the fork loads iNES images and has no disk-system BIOS;
+//   NewPPU      `newppu` is 0 here and the tile capture does nothing there anyway (§6 of
+//               `docs/review/FCEUX-ENGINE.md`), so the movie would play on another PPU;
+//   fourscore   four pads are logged per frame, and this library drives two;
+//   microphone  the Famicom microphone is a third input this library has no word for;
+//   the ports   `FCEUD_SetInput` is a no-op in this build (`zax/zaxstubs.cpp`), the two pads
+//               having been installed by zax_load_rom, so a movie wanting anything else would
+//               be replayed against a standard pad.
+bool zax_movie_supported(const MovieData &md)
+{
+	return md.fds == 0
+		&& !md.PPUflag
+		&& !md.fourscore
+		&& !md.microphone
+		&& md.ports[0] == SI_GAMEPAD
+		&& md.ports[1] == SI_GAMEPAD
+		&& md.ports[2] == SIFC_NONE;
+}
+
+} // namespace
+
+// Set in src/movie.cpp by the one ZAX patch of the movie load path: an FCEUFILE put here is used
+// by the next FCEUI_LoadMovie instead of opening a path, and is consumed by it.
+extern FCEUFILE *zax_movie_override;
+
+int32_t zax_movie_inspect(const uint8_t *data, size_t data_len, zax_movie_info *out)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (data == nullptr || data_len == 0 || out == nullptr)
+	{
+		return ZAX_ERR_BAD_ARGUMENT;
+	}
+
+	ZAX_GUARD(
+		MovieData md;
+		if (!zax_movie_parse(data, data_len, md))
+		{
+			return ZAX_ERR_MOVIE_FORMAT;
+		}
+		zax_movie_describe(md, out);
+		return ZAX_OK;
+	)
+}
+
+int32_t zax_movie_play(const uint8_t *data, size_t data_len)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (data == nullptr || data_len == 0)
+	{
+		return ZAX_ERR_BAD_ARGUMENT;
+	}
+	if (GameInfo == nullptr)
+	{
+		return ZAX_ERR_NO_ROM;
+	}
+
+	ZAX_GUARD(
+		// Parsed and judged *before* anything is committed: FCEUI_LoadMovie re-powers the
+		// machine as its third act, so a refusal after it would leave the game restarted.
+		MovieData md;
+		if (!zax_movie_parse(data, data_len, md))
+		{
+			return ZAX_ERR_MOVIE_FORMAT;
+		}
+		if (md.version != 3)
+		{
+			return ZAX_ERR_MOVIE_FORMAT;
+		}
+		if (!zax_movie_supported(md))
+		{
+			return ZAX_ERR_MOVIE_UNSUPPORTED;
+		}
+		bool stated = false;
+		for (int i = 0; i < 16; i++)
+		{
+			stated = stated || md.romChecksum.data[i] != 0;
+		}
+		if (stated && memcmp(md.romChecksum.data, GameInfo->MD5.data, 16) != 0)
+		{
+			return ZAX_ERR_MOVIE_ROM;
+		}
+
+		// A second stream: the one above was consumed by the parse, and FCEUI_LoadMovie parses
+		// the bytes again itself -- which is the point, the movie being loaded by FCEUX's own
+		// path and not by ours.
+		FCEUFILE *file = new FCEUFILE();
+		file->filename = "zax-movie.fm2";
+		file->logicalPath = file->filename;
+		file->fullFilename = file->filename;
+		file->archiveCount = -1;
+		file->archiveIndex = 0;
+		file->mode = FCEUFILE::READ;
+		file->SetStream(new EMUFILE_MEMORY(const_cast<uint8_t *>(data),
+			static_cast<u32>(data_len)));
+
+		zax_movie_override = file;
+		// Read-only, and no pause frame: a host that wants to stop at a frame counts them
+		// itself, and read+write would let playback become a recording.
+		const bool opened = FCEUI_LoadMovie(file->filename.c_str(), true, 0);
+		if (zax_movie_override != nullptr)
+		{
+			// The load never reached the override; free it rather than leak it.
+			delete zax_movie_override;
+			zax_movie_override = nullptr;
+		}
+		zax_flush_log();
+
+		// FCEUI_LoadMovie answers `true` for "the file did not fail to open", which with an
+		// override it never can, so its return value says little. What movie mode the core is
+		// actually in afterwards says everything.
+		if (!opened || !FCEUMOV_IsPlaying())
+		{
+			return ZAX_ERR_MOVIE_FORMAT;
+		}
+
+		// The movie's region, re-asserted on the driver side. FCEUI_LoadMovie applies `palFlag`
+		// through FCEUI_SetVidSystem (movie.cpp:1108-1111), which reaches the *emulation* -- PAL,
+		// the scanline counts, the sound -- but **not** `pal_emulation`, the driver-owned global
+		// FCEUI_GetRegion reads. Left alone, zax_get_region would report the previous game's
+		// region while the machine ran at the movie's, which is the same class of defect lot
+		// FCEUX-23 step 8 found in the ROM load path. FCEUI_SetRegion sets both (it ends in
+		// FCEUI_SetVidSystem itself) and no frame has run yet, so nothing is disturbed.
+		FCEUI_SetRegion(currMovieData.palFlag ? ZAX_REGION_PAL : ZAX_REGION_NTSC, 0);
+
+		// The load re-powered the machine (`poweron`, movie.cpp:1087), so the API's own frame
+		// counter starts again with it -- as it does in zax_power.
+		g_frames = 0;
+		g_sound = nullptr;
+		g_sound_len = 0;
+		return ZAX_OK;
+	)
+}
+
+int32_t zax_movie_stop(void)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+
+	ZAX_GUARD(
+		if (FCEUMOV_IsLoaded())
+		{
+			FCEUI_StopMovie();
+		}
+		zax_flush_log();
+		return ZAX_OK;
+	)
+}
+
+int32_t zax_movie_mode(void)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+
+	ZAX_GUARD(
+		if (FCEUMOV_IsFinished())
+		{
+			return ZAX_MOVIE_FINISHED;
+		}
+		if (FCEUMOV_IsPlaying())
+		{
+			return ZAX_MOVIE_PLAYING;
+		}
+		return ZAX_MOVIE_NONE;
+	)
+}
+
+int64_t zax_movie_length(void)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+
+	ZAX_GUARD(
+		if (!FCEUMOV_IsPlaying())
+		{
+			return ZAX_ERR_NO_MOVIE;
+		}
+		return static_cast<int64_t>(currMovieData.records.size());
+	)
+}
+
+int64_t zax_movie_frame(void)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+
+	ZAX_GUARD(
+		if (!FCEUMOV_IsPlaying())
+		{
+			return ZAX_ERR_NO_MOVIE;
+		}
+		return static_cast<int64_t>(currFrameCounter);
+	)
+}

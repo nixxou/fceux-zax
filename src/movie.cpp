@@ -1036,6 +1036,12 @@ void MovieData::dumpSaveramTo(std::vector<uint8>* buf, int compressionLevel)
 }
 
 
+#ifdef ZAX_FCEUX_CORE
+// ZAX: set by zax/zaxfceux.cpp just before it calls FCEUI_LoadMovie, and consumed below -- the
+// same mechanism as zax_rom_override is for a cartridge image. See there, and zax/README.md.
+FCEUFILE *zax_movie_override = nullptr;
+#endif
+
 //begin playing an existing movie
 bool FCEUI_LoadMovie(const char *fname, bool _read_only, int _pauseframe)
 {
@@ -1054,7 +1060,21 @@ bool FCEUI_LoadMovie(const char *fname, bool _read_only, int _pauseframe)
 	currMovieData = MovieData();
 
 	curMovieFilename.assign(fname);
-	FCEUFILE *fp = FCEU_fopen(fname,0,"rb",0);
+	FCEUFILE *fp;
+#ifdef ZAX_FCEUX_CORE
+	// ZAX: Zaxnes hands the core movie *bytes*, never a path -- its build has no filesystem at
+	// all. When zax/zaxfceux.cpp has put an FCEUFILE over a memory stream here, that file is used
+	// and no path is opened; everything after this point is FCEUX's own movie load untouched,
+	// including the `delete fp` below that takes ownership of it. Consumed once, so a later load
+	// cannot pick up a stale movie.
+	if (zax_movie_override)
+	{
+		fp = zax_movie_override;
+		zax_movie_override = nullptr;
+	}
+	else
+#endif
+	fp = FCEU_fopen(fname,0,"rb",0);
 	if (!fp) return false;
 	if(fp->isArchive() && !_read_only) {
 		FCEU_PrintError("Cannot open a movie in read+write from an archive.");

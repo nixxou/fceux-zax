@@ -280,6 +280,102 @@ int32_t zax_get_battery_ram(uint8_t *out, size_t out_len);
 // when the cart has no battery, in which case nothing is written.
 int32_t zax_set_battery_ram(const uint8_t *data, size_t data_len);
 
+// --------------------------------------------------------------------------------------------
+// `.fm2` movie playback (lot FCEUX-48 step 3)
+// --------------------------------------------------------------------------------------------
+//
+// Through FCEUX's **own** movie mode (`src/movie.cpp`), and that is not a convenience:
+// `PowerNES` reseeds the random RAM fill from `rand()` on every power-on *unless a movie is
+// active* (fceu.cpp:1031-1039), so a movie's `RAMInitSeed` can only be honoured from inside
+// movie mode. Feeding a movie's inputs frame by frame through zax_set_input would replay a
+// different machine.
+//
+// Everything else follows from FCEUX's own load path (`FCEUI_LoadMovie`): the movie's header
+// decides the region (`palFlag`), the RAM initialisation (`RAMInitOption`/`RAMInitSeed`), the
+// port devices, and whether the machine starts from power-on or from a savestate the movie
+// carries. Playback then overrides whatever zax_set_input was given, FCEUX's
+// `FCEUMOV_AddInputState` loading each frame's record over the logical pad state
+// (movie.cpp:1245-1258).
+//
+// A movie whose header asks for something this build cannot do is **refused**, not played wrong.
+// zax_movie_inspect is how a host finds out which thing it is.
+
+#define ZAX_ERR_MOVIE_FORMAT      -8  // not a version-3 `.fm2`, or truncated
+#define ZAX_ERR_MOVIE_ROM         -9  // recorded on another ROM (romChecksum mismatch)
+#define ZAX_ERR_MOVIE_UNSUPPORTED -10 // the header asks for something this build cannot do
+#define ZAX_ERR_NO_MOVIE          -11 // a call that needs a movie, with none loaded
+
+// What zax_movie_mode reports. The values are not FCEUX's `EMOVIEMODE` bits: only playback
+// exists here, recording and the TAS editor being out of this library.
+#define ZAX_MOVIE_NONE     0  // no movie loaded
+#define ZAX_MOVIE_PLAYING  1  // a movie is loaded and has frames left
+#define ZAX_MOVIE_FINISHED 2  // a movie is loaded and has run out of frames
+
+// A movie's header, as zax_movie_inspect reads it without touching the machine. The port fields
+// carry FCEUX's own device numbers (git.h: `ESI` for the two pads, `ESIFC` for the expansion
+// port), so that a refusal can name the device the movie wants.
+typedef struct
+{
+	int32_t version;          // the `.fm2` format version; 3, a movie being refused otherwise
+	int32_t frames;           // input records in the movie, which is its length
+	int32_t region;           // ZAX_REGION_PAL when `palFlag` is set, ZAX_REGION_NTSC otherwise
+	int32_t ram_init_option;  // ZAX_RAM_INIT_*
+	int32_t ram_init_seed;    // only meaningful with ZAX_RAM_INIT_RANDOM
+	int32_t new_ppu;          // 1 when the header asks for FCEUX's new PPU
+	int32_t fds;              // 1 when the movie is of a Famicom Disk System game
+	int32_t fourscore;        // 1 when four pads are logged per frame
+	int32_t microphone;       // 1 when the Famicom microphone is logged
+	int32_t port0;            // `ESI`: 1 is SI_GAMEPAD, the only one supported here
+	int32_t port1;            // likewise
+	int32_t port2;            // `ESIFC`: 0 is SIFC_NONE, the only one supported here
+	int32_t from_savestate;   // 1 when the movie carries a savestate to start from
+	int32_t from_saveram;     // 1 when it carries battery RAM to start from
+	int32_t rerecord_count;   // the header's own figure, for a host that wants to show it
+	uint8_t rom_md5[16];      // the movie's `romChecksum`; all zero when it states none
+	int32_t rom_md5_known;    // 1 when `rom_md5` is stated, 0 when the movie gives none
+	int32_t rom_md5_matches;  // 1 when it is the loaded ROM's, 0 when not, -1 when unknown
+} zax_movie_info;
+
+// Reads the header of the `.fm2` in `data` into `*out` without touching the machine: no movie is
+// loaded, no power-on happens, and a movie already playing is undisturbed. ZAX_OK, or
+// ZAX_ERR_MOVIE_FORMAT when it is not a version-3 `.fm2`, or ZAX_ERR_BAD_ARGUMENT.
+//
+// `rom_md5_matches` needs a loaded ROM to be 1 or 0; with none it is -1, as it is for a movie
+// that states no checksum. An instance is required, FCEUX's parser being part of the library.
+int32_t zax_movie_inspect(const uint8_t *data, size_t data_len, zax_movie_info *out);
+
+// Loads the `.fm2` in `data` and starts playing it from its own beginning: the machine is
+// re-powered (or restored from the movie's savestate) with the region and the RAM fill the
+// header asks for, and the next zax_run_frame plays frame 0.
+//
+// Refuses rather than playing something else:
+//
+//   ZAX_ERR_MOVIE_FORMAT       not a version-3 `.fm2`, or truncated
+//   ZAX_ERR_MOVIE_ROM          `romChecksum` is stated and is not the loaded ROM's
+//   ZAX_ERR_MOVIE_UNSUPPORTED  `FDS`, `NewPPU`, `fourscore`, `microphone`, or a port device
+//                              other than a standard pad on each of the two pad ports with
+//                              nothing on the expansion port
+//   ZAX_ERR_NO_ROM             no ROM loaded: a movie plays a cartridge, not nothing
+//
+// On any refusal the machine is left exactly as it was.
+int32_t zax_movie_play(const uint8_t *data, size_t data_len);
+
+// Stops playback and unloads the movie. The machine keeps running from where it is, which is
+// FCEUX's own behaviour; a host that wants the game from the start calls zax_power after.
+// ZAX_OK even with no movie loaded, so that stopping twice is not an error.
+int32_t zax_movie_stop(void);
+
+// ZAX_MOVIE_NONE, ZAX_MOVIE_PLAYING or ZAX_MOVIE_FINISHED; negative on error.
+int32_t zax_movie_mode(void);
+
+// Input records in the loaded movie, or ZAX_ERR_NO_MOVIE.
+int64_t zax_movie_length(void);
+
+// The frame of the movie the next zax_run_frame will play -- FCEUX's `currFrameCounter`, which is
+// the movie's own clock and not zax_frame_count's. Equal to zax_movie_length() once playback has
+// finished. ZAX_ERR_NO_MOVIE with no movie loaded.
+int64_t zax_movie_frame(void);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif
