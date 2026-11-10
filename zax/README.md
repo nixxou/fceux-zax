@@ -4,10 +4,11 @@ This is a fork of [FCEUX](https://github.com/TASEmulators/fceux), made for
 [Zaxnes](https://github.com/) — an NES emulator that renders games in 3D — so that FCEUX can be
 offered as a **second emulation engine** beside Zaxnes's own core, chosen per game.
 
-Everything new is in this directory. The four patched FCEUX files are patched only so that the
-core can be compiled **without any driver at all**, so that a ROM can be loaded from memory
-rather than from a path, and so that the tile records Zaxnes's 3D renderer needs can be captured;
-none of it changes how FCEUX emulates.
+Everything new is in this directory. Five of the six patched FCEUX files are patched only so that
+the core can be compiled **without any driver at all**, so that a ROM or a movie can be loaded
+from memory rather than from a path, and so that the tile records Zaxnes's 3D renderer needs can
+be captured; none of that changes how FCEUX emulates. The sixth is a fix to a defect of FCEUX's
+own, written to be submitted upstream (`src/ines.cpp`, see "The CHR-RAM overflow").
 
 ## Licence
 
