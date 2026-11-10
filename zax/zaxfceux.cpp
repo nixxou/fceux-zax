@@ -887,17 +887,25 @@ void zax_movie_describe(const MovieData &md, zax_movie_info *out)
 //               `docs/review/FCEUX-ENGINE.md`), so the movie would play on another PPU;
 //   fourscore   four pads are logged per frame, and this library drives two;
 //   microphone  the Famicom microphone is a third input this library has no word for;
-//   the ports   `FCEUD_SetInput` is a no-op in this build (`zax/zaxstubs.cpp`), the two pads
-//               having been installed by zax_load_rom, so a movie wanting anything else would
-//               be replayed against a standard pad.
+//   the ports   anything but a standard pad or an empty socket is a device this API has no word
+//               for, so the movie's records would be replayed against a standard pad.
+//
+// SI_NONE is accepted on either pad port, and that matters: a one-player `.fm2` records
+// `port1 0`, which is the common case rather than an exotic one. zax_movie_play installs what the
+// header asks for afterwards, so an empty socket reads as empty rather than as this API's own pad.
+bool zax_movie_port_ok(int port)
+{
+	return port == SI_GAMEPAD || port == SI_NONE;
+}
+
 bool zax_movie_supported(const MovieData &md)
 {
 	return md.fds == 0
 		&& !md.PPUflag
 		&& !md.fourscore
 		&& !md.microphone
-		&& md.ports[0] == SI_GAMEPAD
-		&& md.ports[1] == SI_GAMEPAD
+		&& zax_movie_port_ok(md.ports[0])
+		&& zax_movie_port_ok(md.ports[1])
 		&& md.ports[2] == SIFC_NONE;
 }
 
@@ -1003,6 +1011,16 @@ int32_t zax_movie_play(const uint8_t *data, size_t data_len)
 			return ZAX_ERR_MOVIE_FORMAT;
 		}
 
+		// The devices the movie's header asks for, installed on the two pad ports. FCEUX asks
+		// its *driver* to do this (`FCEUD_SetInput`, movie.cpp:1116) and this build's driver is
+		// a no-op stub, so without these two lines a movie that records `port1 0` -- which every
+		// one-player `.fm2` does -- would be replayed with this API's own pad still on port 2,
+		// and a game that reads that port would see buttons the movie never recorded. Only the
+		// two arrangements zax_movie_supported allows can arrive here.
+		FCEUI_SetInput(0, (ESI)currMovieData.ports[0], &g_pads, 0);
+		FCEUI_SetInput(1, (ESI)currMovieData.ports[1], &g_pads, 0);
+		FCEUI_SetInputFourscore(false);
+
 		// The movie's region, re-asserted on the driver side. FCEUI_LoadMovie applies `palFlag`
 		// through FCEUI_SetVidSystem (movie.cpp:1108-1111), which reaches the *emulation* -- PAL,
 		// the scanline counts, the sound -- but **not** `pal_emulation`, the driver-owned global
@@ -1032,6 +1050,14 @@ int32_t zax_movie_stop(void)
 		if (FCEUMOV_IsLoaded())
 		{
 			FCEUI_StopMovie();
+		}
+		// The two standard pads back, since a movie may have left an empty socket on port 2
+		// (see zax_movie_play): the host's own input has to reach the game again.
+		if (GameInfo != nullptr)
+		{
+			FCEUI_SetInput(0, SI_GAMEPAD, &g_pads, 0);
+			FCEUI_SetInput(1, SI_GAMEPAD, &g_pads, 0);
+			FCEUI_SetInputFourscore(false);
 		}
 		zax_flush_log();
 		return ZAX_OK;
