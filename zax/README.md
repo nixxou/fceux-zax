@@ -165,15 +165,24 @@ leave the game restarted):
 | `NewPPU 1` | `newppu` is 0 here, and the tile capture does nothing there in any case |
 | `fourscore 1` | four pads are logged a frame; the API drives two |
 | `microphone 1` | a third input the API has no word for |
-| `port0`/`port1` other than `SI_GAMEPAD`, or `port2` other than `SIFC_NONE` | `FCEUD_SetInput` is a no-op in `zax/zaxstubs.cpp`, the two pads having been installed by `zax_load_rom`, so a movie wanting anything else would be replayed against a standard pad. The refusal is what makes that stub **correct** rather than merely harmless |
+| `port0`/`port1` other than `SI_GAMEPAD` or `SI_NONE`, or `port2` other than `SIFC_NONE` | anything else is a device this API has no word for, so the movie's records would be replayed against a standard pad. **`SI_NONE` is accepted** on either pad port, and that matters: a one-player `.fm2` records `port1 0` for the empty socket, which is the common case rather than an exotic one |
 | a stated `romChecksum` that is not `GameInfo->MD5` | it is a movie of another game |
 
 A movie that states no checksum at all is played: claiming nothing is not claiming the wrong
 thing.
 
-**One thing the fork adds beyond FCEUX's own load**, for the same reason lot FCEUX-23 step 8 had
-to: after a successful load, `zax_movie_play` re-asserts the movie's region with
-`FCEUI_SetRegion`. `FCEUI_LoadMovie` applies `palFlag` through `FCEUI_SetVidSystem`, which reaches
+**Two things the fork adds beyond FCEUX's own load**, both because FCEUX asks its *driver* to do
+them and this build's driver is a stub.
+
+The **ports**: after a successful load, `zax_movie_play` installs the devices the header asks for
+on the two pad ports. FCEUX does this through `FCEUD_SetInput` (`movie.cpp:1116`), a no-op here,
+so without it a movie recording `port1 0` -- which every one-player `.fm2` does -- would be
+replayed with this API's own pad still on port 2, and a game that reads that port would see
+buttons the movie never recorded. `zax_movie_stop` puts the two standard pads back, so the host
+drives the game again.
+
+The **region**: after a successful load, `zax_movie_play` re-asserts it with `FCEUI_SetRegion`,
+for the same reason lot FCEUX-23 step 8 had to do the same to the ROM load path. `FCEUI_LoadMovie` applies `palFlag` through `FCEUI_SetVidSystem`, which reaches
 the **emulation** — `PAL`, the scanline counts, the sound — but not `pal_emulation`, the
 driver-owned global `FCEUI_GetRegion` reads, so without this the API would report the *previous*
 game's region while the machine ran at the movie's.
