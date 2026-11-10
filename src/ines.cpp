@@ -1216,9 +1216,21 @@ static int iNES_Init(int num) {
 				}
 				if (CHRRAMSize > 0)
 				{
-					int mCHRRAMSize = (CHRRAMSize < 1024) ? 1024 : CHRRAMSize; // VPage has a resolution of 1k banks, ensure minimum allocation to prevent malicious access from NES software
+					// A 1k minimum is not enough. setchr8() points all eight VPage slots at one
+					// linear 8k window from the chip base; with a CHR-RAM smaller than 8k,
+					// SetupCartCHRMapping clamps CHRmask8 to 0, so every PPU access to
+					// $0400-$1FFF leaves the buffer (a NES 2.0 header may declare as little as
+					// 64 bytes). setchr4/setchr2 clamp their masks the same way below 4k/2k.
+					// So allocate a full 8k window and leave the declared size the one the
+					// cartridge asked for: FCEU_MemoryRand fills exactly that, which keeps the
+					// random RAM-init option consuming the same RNG values as before (movies
+					// must not be affected), the state block keeps its declared length, and the
+					// padding beyond it is zero and never read back.
+					int mCHRRAMSize = (CHRRAMSize < 8192) ? 8192 : CHRRAMSize;
 					if ((UNIFchrrama = VROM = (uint8*)FCEU_dmalloc(mCHRRAMSize)) == NULL) return 2;
 					FCEU_MemoryRand(VROM, CHRRAMSize);
+					if (mCHRRAMSize > CHRRAMSize)
+						memset(VROM + CHRRAMSize, 0, mCHRRAMSize - CHRRAMSize);
 					SetupCartCHRMapping(0, VROM, CHRRAMSize, 1);
 					AddExState(VROM, CHRRAMSize, 0, "CHRR");
 				}

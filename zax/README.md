@@ -25,7 +25,9 @@ top of upstream.
 
 ## What was changed, and why
 
-Four files in `src/`, **134 added lines** in total, every change marked with a `// ZAX:` comment:
+Five files in `src/`. Four of them are adaptations, **134 added lines** in total, every change
+marked with a `// ZAX:` comment; the fifth is a **bug fix in FCEUX itself** and is deliberately
+*not* marked, so that it can be submitted upstream as it stands (see "The CHR-RAM overflow" below):
 
 | File | Change | Why |
 |---|---|---|
@@ -34,13 +36,16 @@ Four files in `src/`, **134 added lines** in total, every change marked with a `
 | `src/fceu.cpp:437` | a consumed-once `FCEUFILE *zax_rom_override`, checked where `FCEUI_LoadGameVirtual` opens its path | Zaxnes hands the core ROM **bytes**, never a path — it has already read, decompressed and possibly patched the image. Everything after that one point, including the `FCEU_fclose` that takes ownership, is FCEUX's own load path untouched |
 | `src/boards/mmc2and4.cpp` | three accessors for the MMC2/MMC4 `$FD`/`$FE` latch: read it, put it back, and move it on as one pattern fetch would | the capture walks a captured line in display order with the latch moving tile by tile and puts the real latch back afterwards (REQ-CORE-039 and REQ-CORE-033). `latch0` and `latch1` are file-static here, which is why the accessors are too. All three answer "not this board" unless `PPU_hook` is this board's own hook, which `ResetGameLoaded` guarantees is exact |
 | `src/ppu.cpp` (7 places) | the tile capture's two call sites in `DoLine` — the sprites at the start of the line, the background row at the end — plus five one-line updates of the `zax_row_start` / `zax_row_next` pair, and the declarations of all of it | the tile-record capture Zaxnes's 3D renderer needs and FCEUX has no notion of. The two calls read PPU state only, touch no emulation state, and return at once when no tile sink is installed — which is the default. See the next section for the pair |
+| `src/ines.cpp:1217-1234` | the iNES loader's CHR-RAM allocation is padded to **8 KiB** | an upstream heap-buffer-overflow reachable from a cartridge image. The section "The CHR-RAM overflow" below is the whole diagnosis |
 
 Nothing else in FCEUX is touched. In particular the CPU, both PPUs, the APU, the ~270 boards,
 cartridge loading, save-states and movie playback are byte-for-byte upstream's — the `ppu.cpp`
 change adds calls and assignments to two variables of ours, and removes nothing. The proof is
 that `zaxselftest` reports the same digests it reported before the change: on `nestest.nes` over
 60 frames, pixels `e455081e6a3eefe9`, emphasis `d395e456e4e72325`, audio `7fc10a9ce4ed8fcd` over
-47 917 samples, on Windows and on Linux.
+47 917 samples, on Windows and on Linux — and those are still exactly the digests after the
+`ines.cpp` fix, which changes **nothing** for an image whose CHR-RAM is 8 KiB or larger and which
+every other image in reach is.
 
 ### `zax_row_start` / `zax_row_next` (lot FCEUX-6 step 2)
 
@@ -134,7 +139,78 @@ Two limits, stated rather than worked around:
 * a restore demands **exactly** the length the board registered. A save of another length belongs
   to another board, and writing its first bytes would corrupt the game rather than refuse it.
 
-## What is in this directory
+### The CHR-RAM overflow (lot FCEUX-48 step 1)
+
+This is the one change in `src/` that is **not** an adaptation: it is a bug in FCEUX, present
+upstream, and the fix is written so that it can be submitted there as it stands — which is why it
+carries no `// ZAX:` marker, only a comment saying why.
+
+**What happens.** `setchr8()` (`src/cart.cpp:262-274`) points all eight 1 KiB `VPage` slots at one
+*linear* 8 KiB window from the chip base:
+
+    V &= CHRmask8[r];
+    for (x = 7; x >= 0; x--) VPageR[x] = &CHRptr[r][V << 13];
+
+and `SetupCartCHRMapping` (`src/cart.cpp:126-139`) computes `CHRmask8 = (size >> 13) - 1` and then
+**clamps it to 0** when that underflows. So for a chip smaller than 8 KiB the window is still 8 KiB
+wide while the buffer is not, and every PPU access to `$0400-$1FFF` is outside it. `setchr4` and
+`setchr2` clamp the same way below 4 KiB and 2 KiB. (For any size at or above the window, the mask
+is sound even when the size is not a power of two: `V <= (size >> n) - 1` gives
+`(V + 1) << n <= size`.)
+
+**Where a chip that small comes from.** Only one place: the iNES loader's NES 2.0 branch
+(`src/ines.cpp:1215`), `CHRRAMSize = battery_vram_size + vram_size`, where byte 11 encodes each as
+`64 << shift` and may therefore declare as little as 64 bytes. The loader padded the allocation to
+**1 KiB** — its own comment said the padding was there "to prevent malicious access from NES
+software" — which is `VPage`'s *granularity* but not the width of the window `setchr8` installs.
+
+`other/oam3.nes` of `nes-test-roms` is such an image: mapper 7 (ANROM, which calls `setchr8`),
+NES 2.0, 1 KiB of declared CHR-RAM. ASan, on the Linux build, before the fix:
+
+    heap-buffer-overflow, WRITE of size 1
+      #0 B2007   src/ppu.cpp:1008
+      #1 WrMem   src/x6502.cpp:173
+    0 bytes after a 1024-byte region allocated by iNES_Init, src/ines.cpp:1220
+
+**The fix.** Pad the allocation to 8 KiB, and leave everything else alone — the declared size still
+goes to `SetupCartCHRMapping` and to `AddExState`, and `FCEU_MemoryRand` still fills exactly the
+declared size. That matters for three reasons, all of which a different-looking fix would break:
+
+* **movies and savestates are unaffected.** `FCEU_MemoryRand` draws one `xoroshiro128plus` value
+  per byte under `RAMInitOption` 3, so filling the declared size consumes exactly the values it
+  consumed before; and `AddExState(VROM, CHRRAMSize, …)` keeps the `CHRR` block at its old length;
+* the padding is `memset` to zero and is never read back as cartridge data;
+* passing the padded size to `SetupCartCHRMapping` instead — the apparent one-line fix, and the one
+  the earlier diagnosis in Zaxnes's design note proposed — would **not** fix it (`CHRmask8` is still
+  0 for an 8 KiB chip) and *would* change how a sub-8 KiB chip mirrors under `setchr1`/`setchr2`.
+
+**What it is not.** The fix makes the access safe, not accurate: above the declared size the PPU now
+sees the zero padding, where the hardware (and `zax-nes`) would mirror the chip. Making `setchr8`
+mirror per slot is a change to a function every board uses and an emulation decision; it is not
+needed to close the memory error, and it is not taken here.
+
+**Everywhere else CHR-RAM is registered** was checked by reading, and none of it has the same
+defect:
+
+| Where | Size | Addressed by | Verdict |
+|---|---|---|---|
+| `src/unif.cpp:535-547` | 8, 16, 32, 128 or 256 KiB — **8 KiB is the floor** | anything | safe, and `UNIFGI`'s `memset(UNIFchrrama, 0, 8192)` on power is in bounds for the same reason |
+| `src/fds.cpp:970-973` | 8 KiB | `setchr8` | safe |
+| `src/boards/77.cpp:69` | 6 KiB, chip `0x10` | `setchr2r`, `setchr4r` | safe: `CHRmask2 = 2` and `CHRmask4 = 0` keep both windows inside 6 KiB |
+| `src/boards/mmc3.cpp` mappers 74, 165, 191, 192, 194, 195 | 2 or 4 KiB, chip `0x10` | `setchr1r` only | safe: `CHRmask1` is 1 or 3 |
+| `src/boards/252.cpp`, `253.cpp` | 2 KiB, chip `0x10` | `setchr1r` only | safe |
+| `src/boards/n106.cpp:419` | `NTARAM`, 2 KiB, chip `0x10` | `setchr1r` only | safe |
+| `185.cpp`, `sheroes.cpp`, `super24.cpp`, `mmc1.cpp`, `15.cpp`, `addrlatch.cpp`, `et-100`, `et-4320`, `fk23c`, `199`, `168`, `cheapocabra`, `__dummy_mapper`, `coolboy`, `coolgirl`, `vrc5`, `sb-2000`, `fceu.cpp:1572` | 8 KiB or more, or a window of an already larger buffer | anything | safe |
+
+**After the fix**, verified rather than assumed:
+
+* `oam3.nes` runs **3 000 frames clean under ASan** (it faults at about frame 300 without it), and
+  `zaxfceux_selftest` now prints the same digests for it on Windows (MSVC) and Linux — which it
+  could not before, the overflow having read whatever the allocator happened to put there;
+* `nestest.nes` over 60 frames is digest-for-digest the figures above, state hint and length
+  included;
+* of the 446 iNES images in the three ROM sets this work has access to, **exactly one** declares a
+  NES 2.0 CHR-RAM under 8 KiB, and it is `oam3.nes`. Nothing else can have moved.
 
 | File | What it is |
 |---|---|
