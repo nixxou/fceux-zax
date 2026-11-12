@@ -34,6 +34,11 @@ void *FCEU_amalloc(size_t size, size_t alignment)
 
 	#ifdef _MSC_VER
 	void *ret = _aligned_malloc(size,alignment);
+	#elif defined(__ANDROID__)
+	// Zaxnes fork: Bionic declares aligned_alloc from API 28 only, and the APK targets 24.
+	void *ret = NULL;
+	if (posix_memalign(&ret, alignment < sizeof(void*) ? sizeof(void*) : alignment, size) != 0)
+		ret = NULL;
 	#else
 	void *ret = aligned_alloc(alignment,size);
 	#endif
