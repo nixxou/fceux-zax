@@ -30,6 +30,7 @@
 #include "debug.h"
 #include "movie.h"
 #include "cart.h"
+#include "cheat.h"
 
 #include "zaxfceux.h"
 
@@ -691,6 +692,45 @@ int32_t zax_write_memory(uint16_t address, uint8_t value)
 		// The CPU's own write path (fceu.h:83), side effects included: a write to a mapper
 		// register switches banks, which is what a cheat or a Lua poke is asking for.
 		BWrite[address](address, value);
+		return ZAX_OK;
+	)
+}
+
+// --------------------------------------------------------------------------------------------
+// Game Genie (Zaxnes lot CHEATS)
+// --------------------------------------------------------------------------------------------
+//
+// FCEUX's own "substitute" cheats (cheat.cpp, type 1): a read handler at the address returns
+// the value, only while the cartridge's byte is the compare value when there is one. Zaxnes owns
+// the whole list: it is replaced as a whole, and `savecheats` is put back to 0 so that closing
+// the game never writes FCEUX's .cht file (FCEU_FlushGameCheats(0, 0) in FCEU_CloseGame).
+
+extern int savecheats;
+void RebuildSubCheats(void);
+
+int32_t zax_set_read_patches(const zax_read_patch* patches, size_t count)
+{
+	if (!g_live)
+	{
+		return ZAX_ERR_NO_INSTANCE;
+	}
+	if (GameInfo == nullptr)
+	{
+		return ZAX_ERR_NO_ROM;
+	}
+	if (count > 0 && patches == nullptr)
+	{
+		return ZAX_ERR_BAD_ARGUMENT;
+	}
+
+	ZAX_GUARD(
+		FCEU_FlushGameCheats(0, 1);
+		for (size_t i = 0; i < count; i++)
+		{
+			FCEUI_AddCheat("zaxnes", patches[i].address, patches[i].value, patches[i].compare, 1, 1, false);
+		}
+		RebuildSubCheats();
+		savecheats = 0;
 		return ZAX_OK;
 	)
 }

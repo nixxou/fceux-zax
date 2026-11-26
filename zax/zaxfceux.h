@@ -252,6 +252,18 @@ int32_t zax_read_memory(uint16_t address);
 // Writes one byte of the CPU address space as the CPU would, side effects included.
 int32_t zax_write_memory(uint16_t address, uint8_t value);
 
+// Zaxnes lot CHEATS: the Game Genie's codes, as FCEUX's substitute cheats. The CPU reads `value`
+// at `address` while the cartridge holds `compare` there, or always when `compare` is -1. The
+// list replaces the one before; zero patches remove them all. A new ROM starts without any.
+typedef struct zax_read_patch
+{
+	uint16_t address;
+	uint8_t value;
+	int16_t compare;
+} zax_read_patch;
+
+int32_t zax_set_read_patches(const zax_read_patch* patches, size_t count);
+
 // --------------------------------------------------------------------------------------------
 // Battery-backed save memory
 // --------------------------------------------------------------------------------------------
